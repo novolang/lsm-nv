@@ -5,6 +5,75 @@ All notable changes to lsm-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## Unreleased
+
+### Fixed
+
+- A table block whose entry declares a key longer than the key limit, or a key or payload length that cannot fit in the block, is refused instead of overflowing the length sum.
+
+### Changed
+
+- The merge, compaction-planning and table-check internals hold "no source", "no level" and "no earlier offset" as optionals instead of `-1`; no public signature or result changes.
+
+## 0.1.0 — 2026-10-11
+
+Every body under `src/` is written, so the package is a merge tree
+rather than a description of one.  `stability` moves from `draft` to
+`"experimental"`, the manifest floor is novo 0.20.2, the description
+loses its interface-only tail, and the five suite headers lose their
+red-on-purpose note.
+
+### Added
+
+- `tests/lsm_edge_tests.nv` — 20 tests over inputs no writer produces
+  and no caller can ask for: a negative length that arrives as a fault
+  rather than a length, a block whose restart array points outside it,
+  a footer and an index built by hand, a damaged log header and a torn
+  record, a batch that runs out halfway, an entry after the block that
+  held it closed, and a value one byte over the limit.
+- `lsmsst.LsmWriter` carries `block_at` and `last_seq`: where the open
+  block starts, and the sequence of the entry added last, which is what
+  refuses a second version of one key at a sequence that is not lower.
+- `lsmmerge.LsmMerge` carries `last_seq`, `emitted_count` and
+  `dropped_count`: the sequence the last emitted entry carried, and the
+  two totals a compaction reports without walking its own output.
+
+### Changed
+
+- **One assertion in `lsmmem_tests` was unsatisfiable and is
+  repaired.**  `separator("applic", "apply")` answers `"applj"`, five
+  bytes, and the case compared that against the *second* key — also
+  five bytes — so it asked whether 5 < 5.  The case's own name is "it
+  is shorter than the longer of them", and `"applic"` is the longer at
+  six bytes, so the assertion now names the first key.  The bytes it
+  runs on are unchanged, as is every other assertion in the case.  The
+  comment above the fixture named `"application"` where the fixture
+  holds its first six bytes, and now names the bytes that are there.
+  The name settled which side was wrong, which is the test that
+  separates this from a judgement call — the fourth edit of its kind in
+  this directory, recorded in `ORACLE-EDITS.md` class 1.
+- **Twenty-nine `== false` comparisons across the five suites are
+  spelled `not`.**  The 0.20.2 linter raises `redundant-bool` on each
+  and suggests exactly that rewrite, which is the same predicate.  All
+  twenty-nine are pre-existing — `lsmmem` 8, `lsmwal` 8, `lsmlevel` 6,
+  `lsmmerge` 5 and `lsmsst` 2, the same counts at the same lines at
+  `HEAD` — and no assertion's meaning changed.
+
+### Known
+
+- Seventeen lines under `src/` are arms no input reaches, each with a
+  `cov: skip` marker naming its reason: a clamp for an options value no
+  caller builds, a bounds check the caller already made, an error arm
+  on a function with no failure path, and the merge's two indices that
+  cannot be outside its sources.
+- `lsmmem.get` reads the memtable's entry list through its own field
+  on every step rather than through a `let`-bound name.  A shape that
+  bound the list and answered an element of the binding answered a
+  corrupted entry on a later call, and it is filed against the
+  toolchain with both probes and the A/B comparison that showed it.
+  Restoring the binding on novo 0.20.2 reproduced nothing — the probes
+  and every suite answer the same either way — and the filing says so.
+
 ## 0.0.3 — 2026-09-25
 
 The package builds with novo 0.11.  Every body is still `todo()`.

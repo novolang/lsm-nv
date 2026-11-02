@@ -1,0 +1,1121 @@
+// lsm_edge_tests.nv — the paths the five suites reach from the front,
+// seen from the side.
+//
+// EACH CASE HERE IS A PATH A SUITE COVERS PART OF AND THIS ONE
+// COVERS WHOLE: a memtable merged rather than inserted into one entry
+// at a time, a table with more than one data block, a reader driven
+// through its whole protocol, a log carrying a range tombstone, and a
+// planner with a level over its byte budget.  Nothing here is a new
+// rule; every assertion is one of the package's own sentences, on an
+// input the written-out suites do not use.
+
+use std.test
+use std.list
+use std.bytes
+use varint
+use lsmerror
+use lsmmem
+use lsmsst
+use lsmwal
+use lsmlevel
+use lsmmerge
+
+// A key that sorts after `key_of(i - 1)` and before `key_of(i + 1)`,
+// for a table with enough entries to fill more than one data block.
+fn key_of(i: Int) -> [u8]
+    [0x61, (i >>> 8) & 0xFF, i & 0xFF]
+
+// `n` bytes of value, so a block fills without a long literal.
+fn value_of(n: Int) -> [u8]
+    var v: [u8] = []
+    var i = 0
+    while i < n
+        v = list.push(v, i % 251 + 1)
+        i = i + 1
+    v
+
+// A key longer than the options' limit, which is what the writer's
+// length refusal is about.
+fn long_key() -> [u8]
+    var k: [u8] = []
+    var i = 0
+    while i < 65
+        k = list.push(k, 0x61)
+        i = i + 1
+    k
+
+// The caller `lsmsst`'s reader protocol describes: feed it whatever it
+// asks for out of a table's own bytes, until it is ready.  Test-only —
+// no suite reads a file, and this is what a store with a buffer does.
+fn serve(r: LsmReader, bytes: [u8]) -> Result<LsmReader, lsmerror.LsmFault> []
+    var cur = r
+    var going = true
+    while going
+        match lsmsst.wants(cur)
+            LsmReady                 =>
+                going = false
+            LsmNeedLength(_)         =>
+                going = false
+            LsmNeedBytes(_, at, len) =>
+                match lsmsst.feed(cur, at, list.slice(bytes, at, at + len))
+                    Err(f) =>
+                        return Err(f)
+                    Ok(n)  =>
+                        cur = n
+    Ok(cur)
+
+// The four little-endian bytes of `v`: how every offset, length and
+// count in this format is written.
+fn le32(v: Int) -> [u8]
+    [v & 0xFF, (v >>> 8) & 0xFF, (v >>> 16) & 0xFF, (v >>> 24) & 0xFF]
+
+// `bits` with the block checksum appended, so a fixture built here is
+// refused for the reason its case is about and not for a checksum the
+// fixture itself got wrong.
+fn sealed(bits: [u8]) -> [u8]
+    let sum = lsmsst.block_crc().checksum(bytes.from_byte_list(bits))
+    let out = list.concat(bits, le32(sum))
+    out
+
+// A sealed block with its checksum taken off and computed again, for a
+// case that patches a field inside one.
+fn resummed(block: [u8]) -> [u8]
+    sealed(list.slice(block, 0, list.len(block) - 4))
+
+// The four bytes at `at` of `b` set to `v` little-endian.
+fn patch32(b: [u8], at: Int, v: Int) -> [u8]
+    var out = list.clone(b)
+    out[at] = v & 0xFF
+    out[at + 1] = (v >>> 8) & 0xFF
+    out[at + 2] = (v >>> 16) & 0xFF
+    out[at + 3] = (v >>> 24) & 0xFF
+    out
+
+// One entry byte for byte, with the three lengths as written rather
+// than derived.  Every one of these cases is a block no writer would
+// produce, so the lengths cannot come from a length.
+fn entry_bytes(sh: Int, un: Int, pl: Int, sq: Int, kind: Int, key: [u8], value: [u8]) -> [u8]
+    var out: [u8] = []
+    out = list.concat(out, bytes.to_byte_list(varint.encode(sh)))
+    out = list.concat(out, bytes.to_byte_list(varint.encode(un)))
+    out = list.concat(out, bytes.to_byte_list(varint.encode(pl)))
+    out = list.concat(out, bytes.to_byte_list(varint.encode(sq)))
+    out = list.push(out, kind)
+    out = list.concat(out, key)
+    out = list.concat(out, value)
+    out
+
+// A whole block around `body`: its restart offsets, their count, and
+// the checksum over all of it.
+fn raw_block(body: [u8], restarts: [Int], count: Int) -> [u8]
+    var out = list.clone(body)
+    for r in restarts
+        out = list.concat(out, le32(r))
+    out = list.concat(out, le32(count))
+    sealed(out)
+
+// The footer's checksum sits before its magic rather than at the end,
+// so a footer a case has patched is sealed over everything but those
+// last eight bytes.
+fn resealed_footer(f: [u8]) -> [u8]
+    let body = list.slice(f, 0, lsmsst.footer_size() - 8)
+    let sum = lsmsst.block_crc().checksum(bytes.from_byte_list(body))
+    var out = list.concat(body, le32(sum))
+    out = list.concat(out, list.slice(f, lsmsst.footer_size() - 4, lsmsst.footer_size()))
+    out
+
+// A reader that has asked for a footer of a file `room` bytes long and
+// has been handed one.  What a caller does, with the footer built here
+// rather than read, which is the only way to reach a field no writer
+// sets to that value.
+fn fed_footer(footer: [u8], room: Int) -> Result<LsmReader, lsmerror.LsmFault> []
+    let r = lsmsst.feed_length(lsmsst.reader(6), room)
+    lsmsst.feed(r, room - lsmsst.footer_size(), footer)
+
+// ── the vocabulary ───────────────────────────────────────────────────
+
+@test
+fn test_every_fault_kind_has_a_name_a_sentence_and_a_class() [io]
+    // The fault vocabulary is one enum and four functions over it, and
+    // a kind that is missing from any of the four answers nothing a
+    // caller can act on.
+    let kinds: [lsmerror.LsmFaultKind] = [LsmBadMagic(0x12345678), LsmBadVersion(9, 1), LsmBadBlockCrc(4096, 512, 3, 4),
+         LsmBadFooterCrc(5, 6), LsmShort(64, 8), LsmBadVarint(17),
+         LsmUnsortedBlock(64, 2), LsmTooLarge(65, 64), LsmEmptyKey,
+         LsmMemtableFrozen, LsmWalTorn(26), LsmWalStale(52), LsmNoSuchTable(9),
+         LsmUnexpectedFeed(0 - 1, 2), LsmNoSuchLevel(9, 7)]
+
+    test.case("every kind has a short name and a sentence")
+    var corrupt = 0
+    var endings = 0
+    for k in kinds
+        let f = lsmerror.fault(k, 7)
+        test.assert(lsmerror.kind_name(k) != "")
+        test.assert(lsmerror.message(f) != "")
+        test.assert(f.message() != "")
+        test.assert(f.table == 7)
+        if lsmerror.is_corruption(k)
+            corrupt = corrupt + 1
+        if lsmerror.ends_recovery(k)
+            endings = endings + 1
+
+    test.case("seven kinds are damaged bytes and eight are not")
+    test.assert(corrupt == 7)
+    test.assert(list.len(kinds) == 15)
+
+    test.case("and exactly the two log endings stop a recovery")
+    test.assert(endings == 2)
+    test.assert(lsmerror.kind_name(LsmNoSuchLevel(9, 7)) == "no-such-level")
+    test.assert(lsmerror.kind_name(LsmBadVersion(9, 1)) == "bad-version")
+
+// ── the memtable ─────────────────────────────────────────────────────
+
+@test
+fn test_a_batch_of_entries_merges_into_a_sorted_memtable() [io]
+    let m = lsmmem.memtable()
+
+    test.case("an empty memtable is empty in every way it can be")
+    test.assert(lsmmem.count(m) == 0)
+    test.assert(not lsmmem.should_flush(m, lsmmem.default_options()))
+    test.assert(list.len(lsmmem.entries(m)) == 0)
+    test.assert(list.len(lsmmem.key_range(m).smallest) == 0)
+    test.assert(lsmmem.entry_bytes(lsmmem.put([0x61], [0x01], 1)) == 11)
+
+    test.case("a batch arrives in any order and is ordered on the way in")
+    let batch = [lsmmem.put([0x63], [0x03], 3), lsmmem.put([0x61], [0x01], 1),
+                 lsmmem.put([0x62], [0x02], 2)]
+    match lsmmem.insert_batch(m, batch)
+        Err(_)  => test.assert(false)
+        Ok(one) =>
+            test.assert(lsmmem.count(one) == 3)
+            test.assert(not lsmmem.should_flush(one, lsmmem.default_options()))
+            test.assert(lsmmem.keys_eq(lsmmem.key_range(one).smallest, [0x61]))
+            test.assert(lsmmem.keys_eq(lsmmem.key_range(one).largest, [0x63]))
+
+            test.case("a second batch merges: before, after and replacing")
+            let more = [lsmmem.put([0x64], [0x04], 4), lsmmem.put([0x60], [0x00], 0),
+                        lsmmem.put([0x61], [0x09], 1)]
+            match lsmmem.insert_batch(one, more)
+                Err(_)  => test.assert(false)
+                Ok(two) =>
+                    test.case("the replay of a version already there replaces it")
+                    test.assert(lsmmem.count(two) == 5)
+
+                    test.case("freezing fixes the contents and refuses writes")
+                    let frozen = lsmmem.freeze(two)
+                    test.assert(frozen.frozen)
+                    match lsmmem.insert(frozen, lsmmem.put([0x65], [0x05], 5))
+                        Ok(_)  => test.assert(false)
+                        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "memtable-frozen")
+                    match lsmmem.insert_batch(frozen, batch)
+                        Ok(_)  => test.assert(false)
+                        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "memtable-frozen")
+
+                    test.case("a key of zero length is refused and an empty batch is not")
+                    match lsmmem.insert_batch(two, [lsmmem.put([], [], 9)])
+                        Ok(_)  => test.assert(false)
+                        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "empty-key")
+                    match lsmmem.insert_batch(two, [])
+                        Ok(same) => test.assert(lsmmem.count(same) == 5)
+                        Err(_)   => test.assert(false)
+
+@test
+fn test_a_batch_that_runs_out_leaves_the_older_entries_behind() [io]
+    // A memtable's own entries outnumber a small batch whenever the
+    // batch is one key below everything already there, which is the
+    // shape a merge engine feeds when it drains a run from its end.
+    match lsmmem.insert_batch(lsmmem.memtable(),
+                              [lsmmem.put([0x62], [0x02], 8), lsmmem.put([0x63], [0x03], 9)])
+        Err(_)   => test.assert(false)
+        Ok(tail) =>
+            match lsmmem.insert_batch(tail, [lsmmem.put([0x61], [0x01], 2)])
+                Err(_) => test.assert(false)
+                Ok(m)  =>
+                    test.case("the batch goes in front and the rest keeps its order")
+                    test.assert(lsmmem.count(m) == 3)
+                    test.assert(lsmmem.keys_eq(lsmmem.entries(m)[0].key, [0x61]))
+                    test.case("and the sequence bounds cover both sides of the merge")
+                    test.assert(m.min_seq == 2)
+                    test.assert(m.max_seq == 9)
+
+    match lsmmem.insert_batch(lsmmem.memtable(), [lsmmem.put([0x61], [0x01], 9)])
+        Err(_)   => test.assert(false)
+        Ok(head) =>
+            match lsmmem.insert_batch(head, [lsmmem.put([0x62], [0x02], 3)])
+                Err(_) => test.assert(false)
+                Ok(m)  =>
+                    test.case("a later key with an earlier sequence is the minimum")
+                    test.assert(m.min_seq == 3)
+                    test.assert(m.max_seq == 9)
+
+// ── reading a memtable ───────────────────────────────────────────────
+
+@test
+fn test_a_memtable_read_answers_none_and_a_snapshot() [io]
+    let es = [lsmmem.put([0x61], [0x01], 1), lsmmem.put([0x62], [0x02], 2),
+              lsmmem.tombstone([0x63], 3)]
+
+    match lsmmem.insert_batch(lsmmem.memtable(), es)
+        Err(_) => test.assert(false)
+        Ok(m)  =>
+            test.case("a hit answers the entry, a tombstone included")
+            match lsmmem.get(m, [0x63], 99)
+                None    => test.assert(false)
+                Some(e) => test.assert(lsmmem.is_tombstone(e))
+
+            test.case("a key below the first entry stops the walk early")
+            match lsmmem.get(m, [0x30], 99)
+                None    => test.assert(true)
+                Some(_) => test.assert(false)
+
+            test.case("and so does one that runs off the end")
+            match lsmmem.get(m, [0x7A], 99)
+                None    => test.assert(true)
+                Some(_) => test.assert(false)
+
+            test.case("a snapshot below a version does not see it")
+            match lsmmem.get(m, [0x63], 2)
+                None    => test.assert(true)
+                Some(_) => test.assert(false)
+
+            test.case("a scan is half-open and follows the snapshot")
+            test.assert(list.len(lsmmem.scan(m, [0x61], [0x63], 99)) == 2)
+            test.assert(list.len(lsmmem.scan(m, [], [], 99)) == 3)
+            test.assert(list.len(lsmmem.scan(m, [], [], 2)) == 2)
+            test.assert(list.len(lsmmem.scan(m, [0x64], [], 99)) == 0)
+
+            test.case("a range tombstone covers the keys between its ends")
+            test.assert(lsmmem.range_covers(lsmmem.range_tombstone([0x61], [0x64], 1), [0x62]))
+            test.assert(lsmmem.is_tombstone(lsmmem.range_tombstone([0x61], [0x64], 1)))
+            test.assert(lsmmem.range_covers(lsmmem.range_tombstone([0x61], [], 1), [0x7A]))
+            test.assert(not lsmmem.range_covers(lsmmem.put([0x61], [], 1), [0x62]))
+            test.assert(not lsmmem.range_covers(lsmmem.range_tombstone([0x61], [0x64], 1), [0x30]))
+            test.assert(not lsmmem.range_covers(lsmmem.range_tombstone([0x61], [0x64], 1), [0x64]))
+
+// ── the separators and the ranges ────────────────────────────────────
+
+@test
+fn test_a_separator_that_cannot_be_shorter_is_empty() [io]
+    test.case("a prefix has nothing between it and its extension")
+    test.assert(list.len(lsmmem.separator([0x61], [0x61, 0x62])) == 0)
+
+    test.case("nor does a pair in the wrong order")
+    test.assert(list.len(lsmmem.separator([0x62], [0x61])) == 0)
+
+    test.case("nor one whose increment lands on the end of the other")
+    test.assert(list.len(lsmmem.separator([0x61, 0x62], [0x61, 0x63])) == 0)
+
+    test.case("and where one exists it sorts between the two")
+    let s = lsmmem.separator([0x61, 0x62, 0x63], [0x61, 0x62, 0x7A])
+    test.assert(list.len(s) > 0)
+    test.assert(lsmmem.compare_keys([0x61, 0x62, 0x63], s) <= 0)
+    test.assert(lsmmem.compare_keys(s, [0x61, 0x62, 0x7A]) < 0)
+
+@test
+fn test_a_union_of_two_ranges_takes_the_smallest_and_the_largest() [io]
+    let a = lsmmem.range([0x62], [0x64])
+
+    test.case("one range inside the other is the other")
+    let inside = lsmmem.ranges_union(a, lsmmem.range([0x63], [0x63]))
+    test.assert(lsmmem.keys_eq(inside.smallest, [0x62]))
+    test.assert(lsmmem.keys_eq(inside.largest, [0x64]))
+
+    test.case("a range that starts lower and ends higher wins both ends")
+    let around = lsmmem.ranges_union(a, lsmmem.range([0x61], [0x65]))
+    test.assert(lsmmem.keys_eq(around.smallest, [0x61]))
+    test.assert(lsmmem.keys_eq(around.largest, [0x65]))
+
+    test.case("a range that starts lower and ends lower wins one")
+    let before = lsmmem.ranges_union(a, lsmmem.range([0x61], [0x63]))
+    test.assert(lsmmem.keys_eq(before.smallest, [0x61]))
+    test.assert(lsmmem.keys_eq(before.largest, [0x64]))
+
+    test.case("and one that starts higher and ends higher wins the other")
+    let after = lsmmem.ranges_union(a, lsmmem.range([0x63], [0x65]))
+    test.assert(lsmmem.keys_eq(after.smallest, [0x62]))
+    test.assert(lsmmem.keys_eq(after.largest, [0x65]))
+
+    test.case("an empty range holds the empty key and nothing else")
+    test.assert(lsmmem.range_holds(lsmmem.range([], []), []))
+
+// ── the table ────────────────────────────────────────────────────────
+
+@test
+fn test_a_writer_holds_every_kind_of_entry_and_the_counter_agrees() [io]
+    // A put, a tombstone and a range tombstone in one block: the three
+    // payloads the encoder has, and the three the counter has to size
+    // the same way.
+    let o = lsmmem.default_options()
+    let es = [lsmmem.put([0x61], [0x01], 5), lsmmem.tombstone([0x62], 4),
+              lsmmem.range_tombstone([0x63], [0x65], 3)]
+
+    match lsmsst.table_len(es, o)
+        Err(_)      => test.assert(false)
+        Ok(counted) =>
+            match lsmsst.write_table([], es, o)
+                Err(_)  => test.assert(false)
+                Ok(out) =>
+                    test.case("and the counted length is the written one")
+                    test.assert(list.len(out.bytes) == counted)
+                    test.assert(out.footer.entries == 3)
+                    test.assert(out.footer.min_seq == 3)
+                    test.assert(out.footer.max_seq == 5)
+
+                    test.case("the block reads back with every kind kept")
+                    match serve(lsmsst.feed_length(lsmsst.reader(3), list.len(out.bytes)), out.bytes)
+                        Err(_) => test.assert(false)
+                        Ok(r)  =>
+                            test.assert(lsmsst.is_open(r))
+                            test.assert(lsmsst.footer(r).entries == 3)
+                            test.assert(lsmsst.block_count(r) == 1)
+                            match lsmsst.block_request(r, 0)
+                                LsmNeedBytes(_, at, len) =>
+                                    match lsmsst.decode_block(r, at, list.slice(out.bytes, at, at + len))
+                                        Err(_)  => test.assert(false)
+                                        Ok(got) =>
+                                            test.assert(list.len(got) == 3)
+                                            match list.nth(got, 1)
+                                                Some(e) => test.assert(e.kind == LsmDelete)
+                                                None    => test.assert(false)
+                                            match list.nth(got, 2)
+                                                Some(e) => test.assert(e.kind == LsmDeleteRange)
+                                                None    => test.assert(false)
+                                _                        => test.assert(false)
+
+                            test.case("and a reader that has everything refuses more")
+                            match lsmsst.feed(r, 0, [])
+                                Ok(_)  => test.assert(false)
+                                Err(f) => test.assert(lsmerror.kind_name(f.kind) == "unexpected-feed")
+
+@test
+fn test_a_table_with_several_blocks_reads_a_key_out_of_one_of_them() [io]
+    let o = lsmmem.default_options()
+    let v = value_of(40)
+    var es: [lsmmem.LsmEntry] = []
+    var w = lsmsst.writer([], o)
+    var i = 0
+    while i < 400
+        let e = lsmmem.put(key_of(i), list.clone(v), i + 1)
+        es = list.push(es, e)
+        w = lsmsst.add(w, e)!
+        i = i + 1
+
+    test.case("a writer with entries always has a block open, at a later offset")
+    test.assert(w.block_at > 0)
+    test.assert(w.entries == 400)
+
+    match lsmsst.finish(w)
+        Err(_)  => test.assert(false)
+        Ok(out) =>
+            test.case("the count that stops short of writing equals what was written")
+            test.assert(lsmsst.table_len(es, o)! == list.len(out.bytes))
+
+            match serve(lsmsst.feed_length(lsmsst.reader(4), list.len(out.bytes)), out.bytes)
+                Err(_) => test.assert(false)
+                Ok(r)  =>
+                    let blocks = lsmsst.block_count(r)
+
+                    test.case("the index has one entry per data block")
+                    test.assert(blocks > 1)
+                    test.assert(list.len(lsmsst.index_of(r)) == blocks)
+                    test.assert(lsmsst.footer(r).entries == 400)
+
+                    test.case("a lookup lands in the block that could hold the key")
+                    let b = lsmsst.block_for(r, key_of(200))
+                    test.assert(b >= 0)
+                    test.assert(b < blocks)
+                    test.assert(lsmsst.block_for(r, key_of(0)) == 0)
+
+                    test.case("a key past the last separator is in no block")
+                    test.assert(lsmsst.block_for(r, [0x7A]) == 0 - 1)
+
+                    test.case("a request for a block that is not there is not a fetch")
+                    match lsmsst.block_request(r, blocks)
+                        LsmReady => test.assert(true)
+                        _        => test.assert(false)
+
+                    test.case("a range names the blocks it covers, in order")
+                    let few = lsmsst.blocks_for_range(r, key_of(10), key_of(20))
+                    test.assert(list.len(few) > 0)
+                    test.assert(list.len(few) < blocks)
+                    test.assert(list.len(lsmsst.blocks_for_range(r, key_of(0), [])) == blocks)
+                    test.assert(list.len(lsmsst.blocks_for_range(r, [0x7A], [])) == 0)
+
+                    test.case("a block answers a lookup without decoding whole")
+                    match lsmsst.block_request(r, b)
+                        LsmNeedBytes(t, at, len) =>
+                            test.assert(t == 4)
+                            var blk = list.slice(out.bytes, at, at + len)
+                            match lsmsst.find_in_block(r, at, blk, key_of(200), 999)
+                                Err(_)  => test.assert(false)
+                                Ok(hit) =>
+                                    match hit
+                                        Some(e) => test.assert(e.seq == 201)
+                                        None    => test.assert(false)
+                            match lsmsst.find_in_block(r, at, blk, key_of(200), 0)
+                                Err(_)  => test.assert(false)
+                                Ok(hit) =>
+                                    match hit
+                                        Some(_) => test.assert(false)
+                                        None    => test.assert(true)
+                            match lsmsst.find_in_block(r, at, blk, [0x7A], 999)
+                                Err(_)  => test.assert(false)
+                                Ok(hit) =>
+                                    match hit
+                                        Some(_) => test.assert(false)
+                                        None    => test.assert(true)
+                            test.case("a block with a byte flipped fails its own checksum")
+                            blk[0] = blk[0] ^ 0x01
+                            match lsmsst.decode_block(r, at, blk)
+                                Ok(_)  => test.assert(false)
+                                Err(f) => test.assert(lsmerror.kind_name(f.kind) == "bad-block-crc")
+                        _                        => test.assert(false)
+
+                    test.case("a key in the table is never reported absent")
+                    test.assert(not lsmsst.bloom_says_absent(r, key_of(200)))
+
+                    test.case("and the filter does answer absent for some key")
+                    var absent = 0
+                    var probe = 0
+                    while probe < 8
+                        if lsmsst.bloom_says_absent(r, [0x70, probe, probe])
+                            absent = absent + 1
+                        probe = probe + 1
+                    test.assert(absent > 0)
+
+@test
+fn test_a_reader_with_a_footer_and_no_index_is_not_open_yet() [io]
+    let o = lsmmem.default_options()
+    var es: [lsmmem.LsmEntry] = []
+    var i = 0
+    while i < 200
+        es = list.push(es, lsmmem.put(key_of(i), value_of(40), i + 1))
+        i = i + 1
+
+    match lsmsst.write_table([], es, o)
+        Err(_)  => test.assert(false)
+        Ok(out) =>
+            let n = list.len(out.bytes)
+            var r = lsmsst.feed_length(lsmsst.reader(5), n)
+
+            test.case("the footer alone does not open a reader whose index is a fetch away")
+            match lsmsst.wants(r)
+                LsmNeedBytes(_, at, len) =>
+                    test.assert(at == n - lsmsst.footer_size())
+                    match lsmsst.feed(r, at, list.slice(out.bytes, at, at + len))
+                        Err(_)   => test.assert(false)
+                        Ok(next) =>
+                            r = next
+                _                        => test.assert(false)
+            test.assert(not lsmsst.is_open(r))
+
+            test.case("and a reader that has not been told the length refuses bytes")
+            match lsmsst.feed(lsmsst.reader(6), 0, [])
+                Ok(_)  => test.assert(false)
+                Err(f) => test.assert(lsmerror.kind_name(f.kind) == "unexpected-feed")
+
+            match lsmsst.wants(r)
+                LsmNeedBytes(_, want_at, want_len) =>
+                    test.case("a feed of the wrong length is refused as a short feed")
+                    match lsmsst.feed(r, want_at, [0x00])
+                        Ok(_)  => test.assert(false)
+                        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "short")
+
+                    test.case("and one at the wrong offset is refused as an unexpected feed")
+                    match lsmsst.feed(r, want_at + 1, list.slice(out.bytes, want_at, want_at + want_len))
+                        Ok(_)  => test.assert(false)
+                        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "unexpected-feed")
+
+                _                                  => test.assert(false)
+
+            test.case("the index is the next fetch, and then the reader is open")
+            match lsmsst.wants(r)
+                LsmNeedBytes(_, at, len) =>
+                    match lsmsst.feed(r, at, list.slice(out.bytes, at, at + len))
+                        Err(_)   => test.assert(false)
+                        Ok(next) =>
+                            r = next
+                _                        => test.assert(false)
+            test.assert(lsmsst.is_open(r))
+            test.assert(lsmsst.block_count(r) > 1)
+
+            test.case("a file shorter than a footer asks from its first byte")
+            match lsmsst.wants(lsmsst.feed_length(lsmsst.reader(6), 10))
+                LsmNeedBytes(_, at, len) =>
+                    test.assert(at == 0)
+                    test.assert(len == lsmsst.footer_size())
+                _                        => test.assert(false)
+
+@test
+fn test_a_damaged_footer_is_refused_by_the_name_of_what_is_wrong() [io]
+    let o = lsmmem.default_options()
+    let es = [lsmmem.put([0x61], [0x01], 1)]
+
+    match lsmsst.write_table([], es, o)
+        Err(_)  => test.assert(false)
+        Ok(out) =>
+            let n = list.len(out.bytes)
+            let room = lsmsst.footer_size()
+            let at = n - room
+            let crc = lsmsst.block_crc()
+
+            test.case("a byte flipped inside the footer fails its checksum")
+            var sum_bad = list.slice(out.bytes, at, n)
+            sum_bad[4] = sum_bad[4] ^ 0x01
+            match lsmsst.feed(lsmsst.feed_length(lsmsst.reader(9), n), at, sum_bad)
+                Ok(_)  => test.assert(false)
+                Err(f) => test.assert(lsmerror.kind_name(f.kind) == "bad-footer-crc")
+
+            test.case("a footer that is not this format names the magic it found")
+            var magic_bad = list.slice(out.bytes, at, n)
+            magic_bad[room - 1] = magic_bad[room - 1] ^ 0x01
+            match lsmsst.feed(lsmsst.feed_length(lsmsst.reader(9), n), at, magic_bad)
+                Ok(_)  => test.assert(false)
+                Err(f) => test.assert(lsmerror.kind_name(f.kind) == "bad-magic")
+
+            test.case("a version from the future is refused as a version")
+            var version_bad = list.slice(out.bytes, at, n)
+            version_bad[0] = 9
+            let sum = crc.checksum(bytes.from_byte_list(list.slice(version_bad, 0, room - 8)))
+            version_bad[room - 8] = sum & 0xFF
+            version_bad[room - 7] = (sum >>> 8) & 0xFF
+            version_bad[room - 6] = (sum >>> 16) & 0xFF
+            version_bad[room - 5] = (sum >>> 24) & 0xFF
+            match lsmsst.feed(lsmsst.feed_length(lsmsst.reader(9), n), at, version_bad)
+                Ok(_)  => test.assert(false)
+                Err(f) => test.assert(lsmerror.kind_name(f.kind) == "bad-version")
+
+@test
+fn test_a_key_the_options_refuse_is_refused_by_writer_and_counter() [io]
+    let o = lsmmem.default_options()
+    let w = lsmsst.writer([], o)
+
+    test.case("an empty key is refused by name")
+    match lsmsst.add(w, lsmmem.put([], [0x01], 1))
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "empty-key")
+
+    test.case("a key over the limit is refused with both numbers")
+    match lsmsst.add(w, lsmmem.put(long_key(), [0x01], 1))
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f.kind
+                LsmTooLarge(len, limit) =>
+                    test.assert(len == 65)
+                    test.assert(limit == 64)
+                _                       => test.assert(false)
+
+    test.case("the counter refuses the same two the writer does")
+    match lsmsst.table_len([lsmmem.put([], [], 1)], o)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "empty-key")
+    match lsmsst.table_len([lsmmem.put(long_key(), [], 1)], o)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "too-large")
+
+    test.case("and an entry out of order, which a block would not notice")
+    match lsmsst.table_len([lsmmem.put([0x62], [], 2), lsmmem.put([0x61], [], 1)], o)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "unsorted-block")
+
+    test.case("the same key at a sequence that is not lower is refused too")
+    match lsmsst.add(w, lsmmem.put([0x61], [0x01], 5))
+        Err(_)  => test.assert(false)
+        Ok(one) =>
+            match lsmsst.add(one, lsmmem.put([0x61], [0x01], 5))
+                Ok(_)  => test.assert(false)
+                Err(f) => test.assert(lsmerror.kind_name(f.kind) == "unsorted-block")
+            match lsmsst.add(one, lsmmem.put([0x61], [0x01], 4))
+                Ok(two) => test.assert(two.entries == 2)
+                Err(_)  => test.assert(false)
+
+@test
+fn test_a_value_over_the_limit_is_refused_by_its_length() [io]
+    let o = lsmmem.default_options()
+    let huge = bytes.to_byte_list(bytes.zeros(o.max_value_len + 1))
+
+    test.case("the writer refuses one byte over four megabytes")
+    match lsmsst.add(lsmsst.writer([], o), lsmmem.put([0x61], huge, 1))
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f.kind
+                LsmTooLarge(len, limit) =>
+                    test.assert(len == o.max_value_len + 1)
+                    test.assert(limit == o.max_value_len)
+                _                       => test.assert(false)
+
+    test.case("and the counter refuses it on the same walk")
+    match lsmsst.table_len([lsmmem.put([0x61], huge, 1)], o)
+        Ok(_)  => test.assert(false)
+        Err(f) =>
+            match f.kind
+                LsmTooLarge(len, limit) =>
+                    test.assert(len == o.max_value_len + 1)
+                    test.assert(limit == o.max_value_len)
+                _                       => test.assert(false)
+
+// ── blocks and footers built by hand ─────────────────────────────────
+
+@test
+fn test_a_block_no_writer_would_produce_is_refused_by_its_own_name() [io]
+    let r = lsmsst.reader(6)
+
+    test.case("a length field that decodes negative is refused as a varint")
+    match lsmsst.decode_block(r, 0, raw_block(entry_bytes(0, 0 - 1, 1, 1, 0, [0x61], [0x00]), [0], 1))
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "bad-varint")
+
+    test.case("a shared-byte count that is not negative passes the block's walk")
+    test.assert(list.len(raw_block(entry_bytes(0 - 1, 1, 1, 1, 0, [0x61], [0x00]), [0], 1)) > 0)
+    match lsmsst.decode_block(r, 0, raw_block(entry_bytes(0 - 1, 1, 1, 1, 0, [0x61], [0x00]), [0], 1))
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "bad-varint")
+
+    test.case("an entry that shares more bytes than the key before it is refused")
+    match lsmsst.decode_block(r, 0, raw_block(entry_bytes(1, 1, 1, 1, 0, [0x61], [0x00]), [0], 1))
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "bad-varint")
+
+    test.case("an entry claiming more bytes than the block holds is short")
+    match lsmsst.decode_block(r, 0, raw_block(entry_bytes(0, 40, 0, 1, 0, [0x61], []), [0], 1))
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "short")
+
+    test.case("a restart count larger than the block is short too")
+    let one = raw_block(entry_bytes(0, 1, 1, 1, 0, [0x61], [0x00]), [0], 1)
+    match lsmsst.decode_block(r, 0, resummed(patch32(one, list.len(one) - 8, 100)))
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "short")
+
+    test.case("and an offset that lands outside it is an unsorted block")
+    match lsmsst.decode_block(r, 0, resummed(patch32(one, list.len(one) - 12, 4000)))
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "unsorted-block")
+
+    test.case("two entries out of order in one block are unsorted as well")
+    let crossed = raw_block(list.concat(entry_bytes(0, 1, 1, 1, 0, [0x62], [0x00]),
+                                        entry_bytes(0, 1, 1, 2, 0, [0x61], [0x00])),
+                                        [0, 7], 2)
+    match lsmsst.decode_block(r, 0, crossed)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "unsorted-block")
+
+@test
+fn test_a_footer_and_an_index_built_by_hand_are_refused_by_name() [io]
+    let o = lsmmem.default_options()
+    let es = [lsmmem.put([0x61], [0x01], 1), lsmmem.put([0x62], [0x02], 2)]
+
+    match lsmsst.write_table([], es, o)
+        Err(_) => test.assert(false)
+        Ok(w)  =>
+            let room = list.len(w.bytes)
+            let real = list.slice(w.bytes, room - lsmsst.footer_size(), room)
+
+            test.case("a footer whose key lengths are over the room for one is short")
+            var fat = resealed_footer(patch32(real, 32, 65))
+            match fed_footer(fat, room)
+                Ok(_)  => test.assert(false)
+                Err(f) => test.assert(lsmerror.kind_name(f.kind) == "short")
+
+            test.case("a footer that names no filter says so with a minus one")
+            let none = resealed_footer(patch32(real, 24, 0xFFFFFFFF))
+            match fed_footer(none, room)
+                Ok(r)  => test.assert(lsmsst.footer(r).bloom_at == 0 - 1)
+                Err(_) => test.assert(false)
+
+            test.case("a footer with no index asks for the filter instead")
+            let bare = resealed_footer(patch32(real, 20, 0))
+            match fed_footer(bare, room)
+                Ok(r)  =>
+                    match lsmsst.wants(r)
+                        LsmNeedBytes(_, at, len) =>
+                            test.assert(at == w.footer.bloom_at)
+                            test.assert(len == w.footer.bloom_len)
+                        _                        => test.assert(false)
+                Err(_) => test.assert(false)
+
+            test.case("a filter shorter than a checksum is refused as short")
+            var tiny = resealed_footer(patch32(bare, 24, 0))
+            tiny = resealed_footer(patch32(tiny, 28, 1))
+            match fed_footer(tiny, room)
+                Ok(r)  =>
+                    match lsmsst.feed(r, 0, [0x00])
+                        Ok(_)  => test.assert(false)
+                        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "short")
+                Err(_) => test.assert(false)
+
+            test.case("and one whose bytes do not match its checksum by the checksum")
+            var flipped = resealed_footer(patch32(bare, 24, 0))
+            flipped = resealed_footer(patch32(flipped, 28, 5))
+            match fed_footer(flipped, room)
+                Ok(r)  =>
+                    match lsmsst.feed(r, 0, [0x01, 0x00, 0x00, 0x00, 0x00])
+                        Ok(_)  => test.assert(false)
+                        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "bad-block-crc")
+                Err(_) => test.assert(false)
+
+            test.case("an index pointed at a block built here is read as one")
+            let payload = list.concat(le32(0), le32(8))
+            let crossed = raw_block(list.concat(entry_bytes(0, 1, 8, 1, 0, [0x62], payload),
+                                                entry_bytes(0, 1, 8, 2, 0, [0x61], payload)),
+                                                [0, 14], 2)
+            var pointed = resealed_footer(patch32(real, 16, 0))
+            pointed = resealed_footer(patch32(pointed, 20, list.len(crossed)))
+            match fed_footer(pointed, room)
+                Ok(r)  =>
+                    test.case("two separators out of order are an unsorted block")
+                    match lsmsst.feed(r, 0, crossed)
+                        Ok(_)  => test.assert(false)
+                        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "unsorted-block")
+                Err(_) => test.assert(false)
+
+            test.case("an index entry that is not eight bytes is refused as short")
+            let narrow = raw_block(entry_bytes(0, 1, 4, 1, 0, [0x61], [0x00, 0x00, 0x00, 0x00]), [0], 1)
+            var short_one = resealed_footer(patch32(real, 16, 0))
+            short_one = resealed_footer(patch32(short_one, 20, list.len(narrow)))
+            match fed_footer(short_one, room)
+                Ok(r)  =>
+                    match lsmsst.feed(r, 0, narrow)
+                        Ok(_)  => test.assert(false)
+                        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "short")
+                Err(_) => test.assert(false)
+
+            test.case("an index entry past the end of the file is refused as short")
+            let beyond = raw_block(entry_bytes(0, 1, 8, 1, 0, [0x61],
+                                               list.concat(le32(0xFFFFFF), le32(4))),
+                                               [0], 1)
+            var far = resealed_footer(patch32(real, 16, 0))
+            far = resealed_footer(patch32(far, 20, list.len(beyond)))
+            match fed_footer(far, room)
+                Ok(r)  =>
+                    match lsmsst.feed(r, 0, beyond)
+                        Ok(_)  => test.assert(false)
+                        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "short")
+                Err(_) => test.assert(false)
+
+// ── the log ──────────────────────────────────────────────────────────
+
+@test
+fn test_a_log_carries_every_kind_and_reads_back_at_an_offset() [io]
+    // Three records: a put, a tombstone and a range tombstone, whose
+    // end travels in the record's value field.
+    let h = lsmwal.new_header(1, 0x21, 0x22, 1)
+    let es = [lsmmem.put([0x61], [0x01], 1), lsmmem.tombstone([0x62], 2),
+              lsmmem.range_tombstone([0x63], [0x65], 3)]
+
+    match lsmwal.write_batch([], h, es, 0)
+        Err(_) => test.assert(false)
+        Ok(w)  =>
+            test.case("the batch's length is known before it is written")
+            test.assert(lsmwal.batch_len(es) == list.len(w.bytes))
+
+            test.case("a tombstone reads back as a tombstone with no value")
+            match lsmwal.read_record(w.bytes, h, 28)
+                Err(_)  => test.assert(false)
+                Ok(rec) =>
+                    test.assert(rec.kind == LsmDelete)
+                    test.assert(rec.value_len == 0)
+
+            test.case("and a range tombstone's end arrives as its value")
+            match lsmwal.read_record(w.bytes, h, 55)
+                Err(_)  => test.assert(false)
+                Ok(rec) =>
+                    test.assert(rec.kind == LsmDeleteRange)
+                    test.assert(rec.key_len == 1)
+                    test.assert(rec.value_len == 1)
+
+            test.case("a recovery that walks the log keeps all three")
+            let r = lsmwal.replay(lsmwal.recovery(h), 0, w.bytes)
+            let out = lsmwal.committed(r)
+            test.assert(list.len(out) == 3)
+            match lsmwal.stopped_by(r)
+                Some(_) => test.assert(false)
+                None    => test.assert(true)
+
+            test.case("and one that starts past the first record keeps the rest")
+            let later = lsmwal.replay(lsmwal.recovery(h), 28, w.bytes)
+            test.assert(list.len(lsmwal.committed(later)) == 2)
+
+@test
+fn test_a_log_refuses_a_damaged_header_and_a_torn_record_by_name() [io]
+    let h = lsmwal.new_header(1, 0x31, 0x32, 1)
+    let good = lsmwal.write_header([], h)
+    let crc = lsmwal.record_crc()
+
+    test.case("a header with a byte flipped fails its checksum")
+    var sum_bad = list.clone(good)
+    sum_bad[6] = sum_bad[6] ^ 0x01
+    match lsmwal.read_header(sum_bad)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "bad-footer-crc")
+
+    test.case("a version from the future is refused as a version")
+    var version_bad = list.clone(good)
+    version_bad[0] = 9
+    let sum = crc.checksum(bytes.from_byte_list(list.slice(version_bad, 0, 20)))
+    version_bad[20] = sum & 0xFF
+    version_bad[21] = (sum >>> 8) & 0xFF
+    version_bad[22] = (sum >>> 16) & 0xFF
+    version_bad[23] = (sum >>> 24) & 0xFF
+    match lsmwal.read_header(version_bad)
+        Ok(_)  => test.assert(false)
+        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "bad-version")
+
+    match lsmwal.write_record([], h, lsmmem.put([0x61], [0x01], 1), true, 0)
+        Err(_) => test.assert(false)
+        Ok(w)  =>
+            test.case("a record that ends before its header is torn")
+            match lsmwal.read_record(list.slice(w.bytes, 0, 20), h, 0)
+                Ok(_)  => test.assert(false)
+                Err(f) => test.assert(lsmerror.kind_name(f.kind) == "wal-torn")
+
+            test.case("and one that ends inside its payload is torn too")
+            match lsmwal.read_record(list.slice(w.bytes, 0, 27), h, 0)
+                Ok(_)  => test.assert(false)
+                Err(f) => test.assert(lsmerror.kind_name(f.kind) == "wal-torn")
+
+            test.case("so is one whose bytes do not fold to its checksum")
+            var flipped = list.clone(w.bytes)
+            flipped[26] = flipped[26] ^ 0x01
+            match lsmwal.read_record(flipped, h, 0)
+                Ok(_)  => test.assert(false)
+                Err(f) => test.assert(lsmerror.kind_name(f.kind) == "wal-torn")
+
+            test.case("a record behind a damaged one cannot be checked either")
+            let after = list.len(flipped)
+            let past = list.concat(flipped, w.bytes)
+            match lsmwal.read_record(past, h, after)
+                Ok(_)  => test.assert(false)
+                Err(f) => test.assert(lsmerror.kind_name(f.kind) == "wal-torn")
+            test.assert(lsmwal.is_done(lsmwal.replay(lsmwal.recovery(h), after, past)))
+
+            test.case("and one from the generation before a checkpoint is stale")
+            let now = lsmwal.checkpoint(h, 100)
+            match lsmwal.read_record(w.bytes, now, 0)
+                Ok(_)  => test.assert(false)
+                Err(f) =>
+                    test.assert(lsmerror.kind_name(f.kind) == "wal-stale")
+                    test.assert(lsmerror.ends_recovery(f.kind))
+
+// ── the planner ──────────────────────────────────────────────────────
+
+@test
+fn test_a_level_over_its_byte_budget_is_the_compaction_to_run() [io]
+    let o = lsmmem.default_options()
+    let m = lsmlevel.manifest(7)
+
+    test.case("level 0 is counted in tables, so it never has byte pressure")
+    test.assert(lsmlevel.level_budget(0, o) == 0)
+    test.assert(lsmlevel.level_budget(1, o) == o.base_level_bytes)
+    test.assert(lsmlevel.level_pressure(m, 0, o) == 0)
+    test.assert(lsmlevel.level_pressure(m, 1, o) == 0)
+
+    test.case("and a manifest with no second level has nothing to compact")
+    test.assert(lsmlevel.plan_is_empty(lsmlevel.pick(lsmlevel.manifest(1), o)))
+
+    test.case("a level a table and a half over its budget is under pressure")
+    let wide = lsmmem.range(key_of(100), key_of(900))
+    match lsmlevel.add_table(m, lsmlevel.table_ref(1, 1, o.base_level_bytes + o.base_level_bytes / 2,
+                                                  wide, 1, 9, 10))
+        Err(_)  => test.assert(false)
+        Ok(one) =>
+            test.assert(lsmlevel.level_pressure(one, 1, o) == 1500)
+            match lsmlevel.add_table(one, lsmlevel.table_ref(2, 2, 1024,
+                                                             lsmmem.range(key_of(400), key_of(500)), 2, 9, 5))
+                Err(_)  => test.assert(false)
+                Ok(two) =>
+                    test.case("the plan drains the leftmost table and what it touches below")
+                    let p = lsmlevel.pick_with(two, o, 100)
+                    test.assert(not lsmlevel.plan_is_empty(p))
+                    test.assert(list.len(p.inputs) == 2)
+                    test.assert(p.output_level == 2)
+                    test.assert(p.oldest_snapshot == 100)
+                    test.assert(not lsmlevel.plan_may_drop_tombstones(p))
+                    test.assert(lsmlevel.reason_text(p.reason) != "")
+                    test.assert(lsmlevel.plan_bytes(two, p) > 0)
+                    test.assert(lsmlevel.read_amplification(two) == 2)
+
+@test
+fn test_a_manifest_removes_applies_and_walks_a_read_path() [io]
+    let m = lsmlevel.manifest(7)
+    let a = lsmmem.range(key_of(60), key_of(70))
+    let b = lsmmem.range(key_of(61), key_of(63))
+    let c = lsmmem.range(key_of(71), key_of(72))
+
+    match lsmlevel.add_table(m, lsmlevel.table_ref(1, 0, 1024, a, 1, 9, 10))
+        Err(_)  => test.assert(false)
+        Ok(one) =>
+            match lsmlevel.add_table(one, lsmlevel.table_ref(2, 1, 2048, b, 2, 8, 5))
+                Err(_)  => test.assert(false)
+                Ok(two) =>
+                    match lsmlevel.add_table(two, lsmlevel.table_ref(3, 1, 4096, c, 3, 7, 5))
+                        Err(_)    => test.assert(false)
+                        Ok(three) =>
+                            test.case("a read consults every level-0 table and one below")
+                            test.assert(list.len(lsmlevel.read_path(three, key_of(62))) == 2)
+                            test.assert(list.len(lsmlevel.tables_holding(three, 1, key_of(62))) == 1)
+
+                            test.case("and a table two levels down joins the path")
+                            match lsmlevel.add_table(three, lsmlevel.table_ref(4, 2, 512, b, 1, 6, 3))
+                                Err(_)   => test.assert(false)
+                                Ok(four) =>
+                                    test.assert(list.len(lsmlevel.read_path(four, key_of(62))) == 3)
+
+                                    test.case("removing a table keeps the others")
+                                    match lsmlevel.remove_table(four, 2)
+                                        Err(_)   => test.assert(false)
+                                        Ok(kept) =>
+                                            test.assert(list.len(kept.tables) == 3)
+                                            test.assert(list.len(lsmlevel.read_path(kept, key_of(62))) == 2)
+
+                                    test.case("and removing one that is not there names it")
+                                    match lsmlevel.remove_table(four, 99)
+                                        Ok(_)  => test.assert(false)
+                                        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "no-such-table")
+
+                                    test.case("a plan over a range takes only the tables it touches")
+                                    let p = lsmlevel.plan_range(four, 0, key_of(61), key_of(64), 50)
+                                    test.assert(list.len(p.inputs) == 2)
+                                    test.assert(p.output_level == 1)
+                                    test.assert(not lsmlevel.plan_may_drop_tombstones(p))
+                                    test.assert(lsmlevel.reason_text(p.reason) != "")
+
+                                    test.case("and one over a gap touches nothing at all")
+                                    test.assert(lsmlevel.plan_is_empty(
+                                        lsmlevel.plan_range(four, 1, key_of(65), key_of(70), 50)))
+
+                                    test.case("applying a plan removes its inputs and adds its outputs")
+                                    match lsmlevel.apply(four, p, [lsmlevel.table_ref(9, 1, 4096, b, 1, 50, 4)])
+                                        Err(_)   => test.assert(false)
+                                        Ok(next) =>
+                                            test.assert(next.next_id == 10)
+                                            test.assert(list.len(next.tables) == 3)
+
+                                    test.case("an output at a level the manifest has not got is refused")
+                                    match lsmlevel.apply(four, p, [lsmlevel.table_ref(9, 7, 4096, b, 1, 9, 1)])
+                                        Ok(_)  => test.assert(false)
+                                        Err(f) => test.assert(lsmerror.kind_name(f.kind) == "no-such-level")
+
+                                    test.case("plans on neighbouring levels conflict and equal ones do")
+                                    let l1 = lsmlevel.plan_range(four, 0, [], [], 50)
+                                    let l2 = lsmlevel.plan_range(four, 1, [], [], 50)
+                                    test.assert(lsmlevel.plans_conflict(l1, l2))
+                                    test.assert(lsmlevel.plans_conflict(l2, l1))
+                                    test.assert(lsmlevel.plans_conflict(l1, l1))
+
+                                    test.case("and two levels apart do not, whatever they cover")
+                                    let l3 = lsmlevel.plan_range(four, 2, [], [], 50)
+                                    test.assert(not lsmlevel.plans_conflict(l1, l3))
+
+                                    test.case("and every reason a plan can give reads differently")
+                                    test.assert(lsmlevel.reason_text(LsmReasonLevelBytes(2)) != "")
+                                    test.assert(lsmlevel.reason_text(LsmReasonTombstones(7)) != "")
+                                    test.assert(lsmlevel.reason_text(LsmReasonManual) != "")
+
+@test
+fn test_four_level_zero_tables_sweep_in_what_they_touch_below() [io]
+    // Level 0 is compacted on a count, and its tables overlap, so the
+    // plan takes all of them plus every table below that any one of
+    // them shares a key with.
+    let o = lsmmem.default_options()
+    var m = lsmlevel.manifest(7)
+    var i = 0
+    while i < 4
+        let at = i * 10
+        m = lsmlevel.add_table(m, lsmlevel.table_ref(i + 1, 0, 512,
+                                                     lsmmem.range(key_of(100 + at), key_of(105 + at)),
+                                                     1, 9, 1))!
+        i = i + 1
+
+    test.case("four level-0 tables are one compaction and not four")
+    let p = lsmlevel.pick(m, o)
+    test.assert(list.len(p.inputs) == 4)
+    test.assert(p.output_level == 1)
+    test.assert(not p.at_bottom)
+    test.assert(lsmmem.keys_eq(p.keys.smallest, key_of(100)))
+    test.assert(lsmmem.keys_eq(p.keys.largest, key_of(135)))
+
+    test.case("a table below that shares a key with one of them comes too")
+    match lsmlevel.add_table(m, lsmlevel.table_ref(5, 1, 2048,
+                                                   lsmmem.range(key_of(103), key_of(107)), 1, 9, 1))
+        Err(_)  => test.assert(false)
+        Ok(one) =>
+            match lsmlevel.add_table(one, lsmlevel.table_ref(6, 1, 2048,
+                                                             lsmmem.range(key_of(200), key_of(205)), 1, 9, 1))
+                Err(_)  => test.assert(false)
+                Ok(two) =>
+                    test.case("and the one that shares nothing is left where it is")
+                    test.assert(list.len(lsmlevel.pick(two, o).inputs) == 5)
+
+// ── the merge ────────────────────────────────────────────────────────
+
+@test
+fn test_a_range_tombstone_hides_an_older_put_and_says_so() [io]
+    let newer = [lsmmem.range_tombstone([0x61], [0x64], 5)]
+    let older = [lsmmem.put([0x62], [0x01], 1)]
+
+    test.case("a put the range tombstone covers does not survive the merge")
+    let out = lsmmerge.merge_all([newer, older], 99, true)
+    test.assert(list.len(out) == 1)
+    match list.nth(out, 0)
+        Some(e) => test.assert(e.kind == LsmDeleteRange)
+        None    => test.assert(false)
+
+    test.case("a second range tombstone is placed after the one in force")
+    let far = lsmmerge.merge_all([[lsmmem.range_tombstone([0x61], [0x64], 9)],
+                                  [lsmmem.range_tombstone([0x70], [0x75], 5)]],
+                                  99, true)
+    test.assert(list.len(far) == 2)
+    match list.nth(far, 1)
+        Some(e) => test.assert(e.kind == LsmDeleteRange)
+        None    => test.assert(false)
+
+    let m = lsmmerge.merge(1, 99, true)
+
+    test.case("a range tombstone is never dropped for being a tombstone")
+    test.assert(not lsmmerge.would_drop(m, lsmmem.range_tombstone([0x61], [0x64], 1)))
+
+    test.case("a put nothing reaches is kept, and that is what it says")
+    let quiet = lsmmem.put([0x61], [0x01], 1)
+    test.assert(not lsmmerge.would_drop(m, quiet))
+    test.assert(lsmmerge.drop_reason(m, quiet)
+                == "kept: no newer version and no tombstone reaches this one")
+
+    test.case("the two carried rules are passed to the merge, not decided in it")
+    test.assert(m.drop_tombstones)
+    test.assert(m.oldest_snapshot == 99)
+
+    match lsmmerge.feed(m, 0, [lsmmem.range_tombstone([0x61], [0x64], 5), lsmmem.put([0x63], [0x09], 6)])
+        Err(_)  => test.assert(false)
+        Ok(fed) =>
+            test.case("a closed source with entries still waiting is not done")
+            match lsmmerge.close(fed, 0)
+                Err(_) => test.assert(false)
+                Ok(c)  =>
+                    test.assert(not lsmmerge.is_done(c))
+                    test.assert(lsmmerge.waiting_for(c) == 0 - 1)
+
+                    let st = lsmmerge.step(c)
+                    match st.what
+                        LsmMergeEntry(e) => test.assert(e.kind == LsmDeleteRange)
+                        _                => test.assert(false)
+                    test.assert(lsmmerge.emitted(st.merge) == 1)
+                    test.assert(lsmmerge.dropped(st.merge) == 0)
+
+                    test.case("a key the merge has not reached is kept, and it says so")
+                    let quiet2 = lsmmem.put([0x60], [0x01], 1)
+                    test.assert(not lsmmerge.would_drop(st.merge, quiet2))
+                    test.assert(lsmmerge.drop_reason(st.merge, quiet2)
+                                == "kept: no newer version and no tombstone reaches this one")
+
+                    test.case("a version already advanced past supersedes an older one")
+                    let same = lsmmem.put([0x61], [0x09], 4)
+                    test.assert(lsmmerge.would_drop(st.merge, same))
+                    test.assert(lsmmerge.drop_reason(st.merge, same)
+                                == "superseded by a version already advanced past")
+
+                    test.case("and a put the emitted range covers is the range's doing")
+                    let under = lsmmem.put([0x62], [0x01], 1)
+                    test.assert(lsmmerge.would_drop(st.merge, under))
+                    test.assert(lsmmerge.drop_reason(st.merge, under)
+                                == "covered by a range tombstone older than every reader")

@@ -1,10 +1,6 @@
 // lsmwal_tests.nv — the log, and the three ways a recovery loses data
 // if it is written the obvious way.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: lsm-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // THE THREE CASES THAT MATTER ARE THE ENDINGS.  A log that ends
 // cleanly is the easy case and every implementation gets it right.
 // The ones worth asserting are: a half-written last record, a record
@@ -83,7 +79,7 @@ fn test_a_record_carries_the_generation_so_a_stale_one_is_recognised() [io]
                     test.assert(lsmwal.is_current(rec, h))
 
                     test.case("and stale against the generation after it")
-                    test.assert(lsmwal.is_current(rec, old) == false)
+                    test.assert(not lsmwal.is_current(rec, old))
 
 @test
 fn test_only_the_last_record_of_a_batch_is_the_commit() [io]
@@ -104,7 +100,7 @@ fn test_only_the_last_record_of_a_batch_is_the_commit() [io]
             test.case("the first record is not a commit")
             match lsmwal.read_record(w.bytes, h, 0)
                 Err(_)  => test.assert(false)
-                Ok(rec) => test.assert(rec.commit == false)
+                Ok(rec) => test.assert(not rec.commit)
 
     test.case("and batch_len counted it before it was written")
     match lsmwal.write_batch([], h, es, 0)
@@ -154,7 +150,7 @@ fn test_a_torn_tail_keeps_everything_before_it_and_is_not_corruption() [io]
                     test.assert(lsmerror.ends_recovery(k))
 
                     test.case("which is NOT corruption")
-                    test.assert(lsmerror.is_corruption(k) == false)
+                    test.assert(not lsmerror.is_corruption(k))
 
                 None    => test.assert(false)
 
@@ -200,7 +196,7 @@ fn test_a_stale_record_ends_recovery_and_is_not_corruption_either() [io]
             match lsmwal.stopped_by(r)
                 Some(k) =>
                     test.assert(lsmerror.ends_recovery(k))
-                    test.assert(lsmerror.is_corruption(k) == false)
+                    test.assert(not lsmerror.is_corruption(k))
                 None    => test.assert(false)
 
 @test
@@ -231,7 +227,7 @@ fn test_a_recovery_fed_in_chunks_reaches_the_same_answer() [io]
             test.case("a fresh recovery has nothing and is not done")
             let start = lsmwal.recovery(h)
             test.assert(start.committed_at == 0)
-            test.assert(lsmwal.is_done(start) == false)
+            test.assert(not lsmwal.is_done(start))
 
             test.case("and one fed the whole log has everything")
             test.assert(list.len(lsmwal.committed(lsmwal.replay(start, 0, w.bytes)))
@@ -274,10 +270,10 @@ fn test_every_fault_names_itself_and_the_table_it_is_about() [io]
 
     test.case("a corrupt block is corruption and a torn log is not")
     test.assert(lsmerror.is_corruption(LsmBadBlockCrc(4096, 512, 1, 2)))
-    test.assert(lsmerror.is_corruption(LsmWalTorn(0)) == false)
-    test.assert(lsmerror.is_corruption(LsmWalStale(0)) == false)
+    test.assert(not lsmerror.is_corruption(LsmWalTorn(0)))
+    test.assert(not lsmerror.is_corruption(LsmWalStale(0)))
 
     test.case("and only the two log endings end recovery")
     test.assert(lsmerror.ends_recovery(LsmWalTorn(0)))
     test.assert(lsmerror.ends_recovery(LsmWalStale(0)))
-    test.assert(lsmerror.ends_recovery(LsmBadMagic(0)) == false)
+    test.assert(not lsmerror.ends_recovery(LsmBadMagic(0)))

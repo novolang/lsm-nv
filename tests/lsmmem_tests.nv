@@ -1,9 +1,5 @@
 // lsmmem_tests.nv — the order, and the memtable built on it.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: lsm-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // THE COMPARATOR IS ASSERTED IN BOTH DIRECTIONS, every time.  It is
 // the one function the whole package is built on and its descending
 // half is the half people write ascending; an assertion that only
@@ -32,7 +28,7 @@ fn test_keys_compare_unsigned_and_shorter_is_less() [io]
     test.case("equal keys compare equal in both directions")
     test.assert(lsmmem.compare_keys([0x61], [0x61]) == 0)
     test.assert(lsmmem.keys_eq([0x61], [0x61]))
-    test.assert(lsmmem.keys_eq([0x61], [0x62]) == false)
+    test.assert(not lsmmem.keys_eq([0x61], [0x62]))
 
     test.case("and an empty key is less than everything")
     test.assert(lsmmem.compare_keys([], [0x00]) < 0)
@@ -66,7 +62,7 @@ fn test_a_tombstone_is_an_entry_and_orders_like_one() [io]
 
     test.case("it says what it is")
     test.assert(lsmmem.is_tombstone(gone))
-    test.assert(lsmmem.is_tombstone(value) == false)
+    test.assert(not lsmmem.is_tombstone(value))
 
     test.case("and it carries no value")
     test.assert(list.len(gone.value) == 0)
@@ -85,10 +81,10 @@ fn test_a_range_tombstone_covers_keys_that_have_no_tombstone_of_their_own() [io]
     test.assert(lsmmem.range_covers(r, [0x62]))
 
     test.case("the high end is NOT — the range is half-open")
-    test.assert(lsmmem.range_covers(r, [0x63]) == false)
+    test.assert(not lsmmem.range_covers(r, [0x63]))
 
     test.case("and a key outside it is not")
-    test.assert(lsmmem.range_covers(r, [0x60]) == false)
+    test.assert(not lsmmem.range_covers(r, [0x60]))
 
     test.case("an empty end covers to the end of the keyspace")
     let open = lsmmem.range_tombstone([0x61], [], 5)
@@ -110,8 +106,8 @@ fn test_prefix_end_is_the_key_that_ends_a_prefix_scan() [io]
 
 @test
 fn test_a_separator_need_not_be_a_key_that_exists() [io]
-    // The trick that makes an SSTable's index small: "application" and
-    // "apply" separate at "appli", five bytes instead of eleven.
+    // The trick that makes an SSTable's index small: "applic" and
+    // "apply" separate at "applj", five bytes instead of six.
     let a = [0x61, 0x70, 0x70, 0x6C, 0x69, 0x63]
     let b = [0x61, 0x70, 0x70, 0x6C, 0x79]
     let s = lsmmem.separator(a, b)
@@ -121,7 +117,7 @@ fn test_a_separator_need_not_be_a_key_that_exists() [io]
     test.assert(lsmmem.compare_keys(s, b) < 0)
 
     test.case("and it is shorter than the longer of them")
-    test.assert(list.len(s) < list.len(b))
+    test.assert(list.len(s) < list.len(a))
 
     test.case("a key that is a prefix of the next has no separator")
     test.assert(list.len(lsmmem.separator([0x61], [0x61, 0x62])) == 0)
@@ -133,7 +129,7 @@ fn test_a_memtable_keeps_its_entries_sorted_so_a_flush_is_a_walk() [io]
     test.case("an empty memtable holds nothing")
     test.assert(m.bytes == 0)
     test.assert(lsmmem.count(m) == 0)
-    test.assert(m.frozen == false)
+    test.assert(not m.frozen)
 
     test.case("entries go in in any order")
     match lsmmem.insert(m, lsmmem.put([0x63], [0x01], 3))
@@ -228,7 +224,7 @@ fn test_a_memtable_knows_when_it_is_full_and_what_it_spans() [io]
     let o = lsmmem.default_options()
 
     test.case("an empty one is not full")
-    test.assert(lsmmem.should_flush(lsmmem.memtable(), o) == false)
+    test.assert(not lsmmem.should_flush(lsmmem.memtable(), o))
 
     test.case("the defaults are LevelDB's, and the block size is 4 KB")
     test.assert(o.block_bytes == 4096)
@@ -253,14 +249,14 @@ fn test_a_range_is_inclusive_at_both_ends_and_ranges_overlap_by_a_key() [io]
     test.case("a range holds both its ends")
     test.assert(lsmmem.range_holds(a, [0x61]))
     test.assert(lsmmem.range_holds(a, [0x63]))
-    test.assert(lsmmem.range_holds(a, [0x64]) == false)
+    test.assert(not lsmmem.range_holds(a, [0x64]))
 
     test.case("two ranges touching at one key DO overlap")
     test.assert(lsmmem.ranges_overlap(a, b))
     test.assert(lsmmem.ranges_overlap(b, a))
 
     test.case("and two that do not share a key do not")
-    test.assert(lsmmem.ranges_overlap(a, c) == false)
+    test.assert(not lsmmem.ranges_overlap(a, c))
 
     test.case("a union spans both")
     let u = lsmmem.ranges_union(a, c)

@@ -1,8 +1,6 @@
 // lsmerror.nv — why a run of bytes is not the table it claimed to be,
 // and why an operation on a store will not proceed.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // EVERY FAULT NAMES A PLACE IN A FILE THE CALLER OWNS.  This package
 // reads nothing: the caller hands it bytes and it says what they are.
 // So a fault carries a table id and a byte offset rather than a path,
@@ -80,6 +78,35 @@ pub struct LsmFault
     // filename; this package never sees one.
     table: Int
 
+// The sentence `message` and the `Error` impl both answer.
+//
+// It is one function rather than two so that a fault's line is the
+// same wherever a caller reads it, and so that the `Error` impl does
+// not call the module function of the same name and recurse.
+fn sentence(f: LsmFault) -> Str
+    let head = "lsm-nv: table ${f.table}: ${kind_name(f.kind)}"
+    match f.kind
+        LsmBadMagic(got)                   => "${head}: the magic number is ${got}, not this format's"
+        LsmBadVersion(got, best)           => "${head}: format version ${got}, and this build reads ${best}"
+        LsmBadBlockCrc(at, len, want, got) =>
+            "${head}: the block at ${at} of ${len} bytes checksums to ${got}, not ${want}"
+        LsmBadFooterCrc(want, got)         =>
+            "${head}: the footer checksums to ${got}, not ${want}"
+        LsmShort(want, have)               => "${head}: ${want} bytes were asked for and ${have} are there"
+        LsmBadVarint(at)                   => "${head}: the varint at ${at} runs past the end of its buffer"
+        LsmUnsortedBlock(at, i)            =>
+            "${head}: entry ${i} of the block at ${at} sorts below the one before it"
+        LsmTooLarge(len, limit)            => "${head}: ${len} bytes is over the limit of ${limit}"
+        LsmEmptyKey                        => "${head}: a key of zero length"
+        LsmMemtableFrozen                  => "${head}: the memtable is frozen and being flushed"
+        LsmWalTorn(at)                     => "${head}: the log ends in a half-written record at ${at}"
+        LsmWalStale(at)                    => "${head}: the record at ${at} is from before the last checkpoint"
+        LsmNoSuchTable(id)                 => "${head}: the manifest has no table ${id}"
+        LsmUnexpectedFeed(wanted, got)     =>
+            "${head}: the merge wanted source ${wanted} and was fed ${got}"
+        LsmNoSuchLevel(lv, levels)         =>
+            "${head}: level ${lv} of ${levels}"
+
 // `LsmFault` is an `Error`, which is what lets `Result<T, LsmFault>`
 // exist at all — every fallible signature in `lsmmem`, `lsmsst`,
 // `lsmwal`, `lsmlevel` and `lsmmerge` answers with one.
@@ -89,10 +116,8 @@ impl Error for LsmFault
     //
     // It names a table id and not a filename, for the reason the
     // module comment gives: this package never sees one.
-    //
-    // Panics with `not implemented` until the bodies land.
     fn message(self) -> Str
-        todo("lsm-nv.LsmFault.message")
+        sentence(self)
 
 // A fault, built.
 //
@@ -103,7 +128,7 @@ impl Error for LsmFault
 //     println("${lsmerror.fault(LsmEmptyKey, 0 - 1).table}")
 // ```
 pub fn fault(kind: LsmFaultKind, table: Int) -> LsmFault []
-    todo("lsm-nv.lsmerror.fault")
+    LsmFault { kind: kind, table: table }
 
 // The short name of a fault kind: `bad-magic`, `bad-block-crc`,
 // `wal-torn`.
@@ -115,7 +140,22 @@ pub fn fault(kind: LsmFaultKind, table: Int) -> LsmFault []
 //     println(lsmerror.kind_name(LsmEmptyKey))
 // ```
 pub fn kind_name(kind: LsmFaultKind) -> Str []
-    todo("lsm-nv.lsmerror.kind_name")
+    match kind
+        LsmBadMagic(_)             => "bad-magic"
+        LsmBadVersion(_, _)        => "bad-version"
+        LsmBadBlockCrc(_, _, _, _) => "bad-block-crc"
+        LsmBadFooterCrc(_, _)      => "bad-footer-crc"
+        LsmShort(_, _)             => "short"
+        LsmBadVarint(_)            => "bad-varint"
+        LsmUnsortedBlock(_, _)     => "unsorted-block"
+        LsmTooLarge(_, _)          => "too-large"
+        LsmEmptyKey                => "empty-key"
+        LsmMemtableFrozen          => "memtable-frozen"
+        LsmWalTorn(_)              => "wal-torn"
+        LsmWalStale(_)             => "wal-stale"
+        LsmNoSuchTable(_)          => "no-such-table"
+        LsmUnexpectedFeed(_, _)    => "unexpected-feed"
+        LsmNoSuchLevel(_, _)       => "no-such-level"
 
 // One line a person can act on, naming the table and the offset.
 //
@@ -126,7 +166,7 @@ pub fn kind_name(kind: LsmFaultKind) -> Str []
 //     println(lsmerror.message(lsmerror.fault(LsmEmptyKey, 0 - 1)))
 // ```
 pub fn message(f: LsmFault) -> Str []
-    todo("lsm-nv.lsmerror.message")
+    sentence(f)
 
 // True when the fault means the bytes on disk are damaged, as opposed
 // to the caller having asked for something impossible.
@@ -143,7 +183,15 @@ pub fn message(f: LsmFault) -> Str []
 //     println("${lsmerror.is_corruption(LsmEmptyKey)}")
 // ```
 pub fn is_corruption(kind: LsmFaultKind) -> Bool []
-    todo("lsm-nv.lsmerror.is_corruption")
+    match kind
+        LsmBadMagic(_)             => true
+        LsmBadVersion(_, _)        => true
+        LsmBadBlockCrc(_, _, _, _) => true
+        LsmBadFooterCrc(_, _)      => true
+        LsmShort(_, _)             => true
+        LsmBadVarint(_)            => true
+        LsmUnsortedBlock(_, _)     => true
+        _                          => false
 
 // True when recovery should stop at this fault and keep what it has,
 // rather than refusing the log.
@@ -161,4 +209,7 @@ pub fn is_corruption(kind: LsmFaultKind) -> Bool []
 //     println("${lsmerror.ends_recovery(LsmWalTorn(4096))}")
 // ```
 pub fn ends_recovery(kind: LsmFaultKind) -> Bool []
-    todo("lsm-nv.lsmerror.ends_recovery")
+    match kind
+        LsmWalTorn(_)  => true
+        LsmWalStale(_) => true
+        _              => false

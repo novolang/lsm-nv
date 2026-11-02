@@ -1,10 +1,6 @@
 // lsmsst_tests.nv — the table format, and the reader that reads
 // nothing.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: lsm-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // THE ASSERTIONS ARE ROUND TRIPS AND REFUSALS.  A table format's bugs
 // are a length written as the compressed one and read as the raw one,
 // an offset counted from the block rather than the file, and a binary
@@ -126,7 +122,7 @@ fn test_the_reader_asks_before_it_can_answer() [io]
         _                => test.assert(false)
 
     test.case("it is not open yet")
-    test.assert(lsmsst.is_open(r) == false)
+    test.assert(not lsmsst.is_open(r))
 
     test.case("and once told the length it asks for the footer, at the end")
     let sized = lsmsst.feed_length(r, 8192)
@@ -157,7 +153,7 @@ fn test_the_bloom_filters_asymmetry_is_in_its_name() [io]
     let r = lsmsst.reader(7)
 
     test.case("a table with no filter never claims a key is absent")
-    test.assert(lsmsst.bloom_says_absent(r, [0x61]) == false)
+    test.assert(not lsmsst.bloom_says_absent(r, [0x61]))
 
     test.case("the hash is published so a filter built out of band matches")
     test.assert(lsmsst.bloom_hash([0x61]) == lsmsst.bloom_hash([0x61]))

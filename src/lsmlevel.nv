@@ -1,8 +1,6 @@
 // lsmlevel.nv — the manifest of levels, and the planner that answers
 // which tables to merge next.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE PLANNER ANSWERS A PLAN AND PERFORMS NOTHING.  `pick` reads the
 // manifest and returns a `LsmPlan` — these inputs, that output level,
 // this key range — and the store decides whether to run it, when, and
@@ -108,6 +106,111 @@ pub enum LsmReason
     // The caller asked for a specific range.
     LsmReasonManual
 
+// `xs` in the order a read consults them: highest id first for level
+// 0, whose tables overlap and where the newest wins, and by smallest
+// key for a level whose tables are disjoint.
+//
+// Selection rather than `list.sort_by`, whose ordering by a
+// pair-valued key is wrong on the compiled leg; and a wrong order here
+// is a stale value answered with nothing to show for it.
+fn ordered(xs: [LsmTableRef], newest_first: Bool) -> [LsmTableRef]
+    var left = list.clone(xs)
+    var out: [LsmTableRef] = []
+    while list.len(left) > 0
+        var best = 0
+        for i in 1..list.len(left)
+            if comes_first(left[i], left[best], newest_first)
+                best = i
+        out = list.push(out, left[best])
+        var rest: [LsmTableRef] = []
+        for j in 0..list.len(left)
+            if j != best
+                rest = list.push(rest, left[j])
+        left = rest
+    out
+
+// True when a read consults `a` before `b`, under the same two orders
+// `ordered` sorts by.
+fn comes_first(a: LsmTableRef, b: LsmTableRef, newest_first: Bool) -> Bool
+    if newest_first
+        return a.id > b.id
+    lsmmem.compare_keys(a.keys.smallest, b.keys.smallest) < 0
+
+// True when `ids` holds `id`.
+fn holds_id(ids: [Int], id: Int) -> Bool
+    var found = false
+    for x in ids
+        if x == id
+            found = true
+    found
+
+// True when the inclusive range `r` shares a key with the half-open
+// `[from, to)`.  An empty `to` is no upper bound, which is how the
+// rest of the package treats an empty end.
+fn range_touches(r: lsmmem.LsmRange, from: [u8], to: [u8]) -> Bool
+    if lsmmem.compare_keys(r.largest, from) < 0
+        return false
+    if list.len(to) > 0 and lsmmem.compare_keys(r.smallest, to) >= 0
+        return false
+    true
+
+// True when two compactions' output levels are the same or adjacent:
+// one writes a level the other reads, so the two must not run at once.
+fn levels_touch(a: Int, b: Int) -> Bool
+    if a == b
+        return true
+    if a == b + 1
+        return true
+    b == a + 1
+
+// A plan with no inputs, which is what `pick` answers when no trigger
+// has fired.
+fn empty_plan(levels: Int) -> LsmPlan
+    LsmPlan { reason: LsmReasonManual, inputs: [], output_level: levels - 1,
+              keys: lsmmem.range([], []), oldest_snapshot: 0, at_bottom: true }
+
+// The plan for level 0: every level-0 table, newest first, plus every
+// table at level 1 that any of them touches.
+fn l0_plan(m: LsmManifest, oldest_snapshot: Int) -> LsmPlan
+    let above = tables_at(m, 0)
+    var inputs: [Int] = []
+    var keys = lsmmem.range([], [])
+    for i in 0..list.len(above)
+        inputs = list.push(inputs, above[i].id)
+        if i == 0
+            keys = lsmmem.range(list.clone(above[i].keys.smallest),
+                                list.clone(above[i].keys.largest))
+        else
+            keys = lsmmem.ranges_union(keys, above[i].keys)
+    let below = tables_at(m, 1)
+    for j in 0..list.len(below)
+        if lsmmem.ranges_overlap(keys, below[j].keys)
+            inputs = list.push(inputs, below[j].id)
+    LsmPlan { reason: LsmReasonL0Count, inputs: inputs, output_level: 1, keys: keys,
+              oldest_snapshot: oldest_snapshot, at_bottom: 1 == m.levels - 1 }
+
+// The plan for a level over its byte budget: its leftmost table by key,
+// and every table one level down whose keys that table touches.  The
+// leftmost each time, so a level still over budget after one plan
+// drains from the left rather than picking the same table forever.
+fn level_plan(m: LsmManifest, level: Int, oldest_snapshot: Int) -> LsmPlan
+    let es = tables_at(m, level)
+    if list.len(es) == 0
+        // cov: skip — the planner picks a level by positive pressure, which needs a table in it
+        return empty_plan(m.levels)
+    let head = es[0]
+    var inputs: [Int] = []
+    inputs = list.push(inputs, head.id)
+    var keys = lsmmem.range(list.clone(head.keys.smallest), list.clone(head.keys.largest))
+    let below = tables_at(m, level + 1)
+    for i in 0..list.len(below)
+        if lsmmem.ranges_overlap(head.keys, below[i].keys)
+            inputs = list.push(inputs, below[i].id)
+            keys = lsmmem.ranges_union(keys, below[i].keys)
+    LsmPlan { reason: LsmReasonLevelBytes(level), inputs: inputs, output_level: level + 1,
+              keys: keys, oldest_snapshot: oldest_snapshot,
+              at_bottom: level + 1 == m.levels - 1 }
+
 // An empty manifest with `levels` levels.
 //
 // ```novo
@@ -117,7 +220,7 @@ pub enum LsmReason
 //     println("${lsmlevel.manifest(7).levels}")
 // ```
 pub fn manifest(levels: Int) -> LsmManifest []
-    todo("lsm-nv.lsmlevel.manifest")
+    LsmManifest { tables: [], levels: levels, next_seq: 1, next_id: 1 }
 
 // A table reference, built.
 //
@@ -131,7 +234,8 @@ pub fn manifest(levels: Int) -> LsmManifest []
 // ```
 pub fn table_ref(id: Int, level: Int, bytes: Int, keys: lsmmem.LsmRange, min_seq: Int, max_seq: Int,
                  entries: Int) -> LsmTableRef []
-    todo("lsm-nv.lsmlevel.table_ref")
+    LsmTableRef { id: id, level: level, bytes: bytes, keys: keys, min_seq: min_seq,
+                  max_seq: max_seq, entries: entries }
 
 // `m` with `t` added.
 //
@@ -148,7 +252,14 @@ pub fn table_ref(id: Int, level: Int, bytes: Int, keys: lsmmem.LsmRange, min_seq
 //         Err(_) => println("no such level")
 // ```
 pub fn add_table(m: LsmManifest, t: LsmTableRef) -> Result<LsmManifest, lsmerror.LsmFault> []
-    todo("lsm-nv.lsmlevel.add_table")
+    if t.level < 0 or t.level >= m.levels
+        return Err(lsmerror.fault(LsmNoSuchLevel(t.level, m.levels), 0 - 1))
+    var tabs = list.clone(m.tables)
+    tabs = list.push(tabs, t)
+    var nid = m.next_id
+    if t.id >= nid
+        nid = t.id + 1
+    Ok(LsmManifest { tables: tabs, levels: m.levels, next_seq: m.next_seq, next_id: nid })
 
 // `m` with table `id` removed.
 //
@@ -161,7 +272,17 @@ pub fn add_table(m: LsmManifest, t: LsmTableRef) -> Result<LsmManifest, lsmerror
 //         Err(_) => println("no such table")
 // ```
 pub fn remove_table(m: LsmManifest, id: Int) -> Result<LsmManifest, lsmerror.LsmFault> []
-    todo("lsm-nv.lsmlevel.remove_table")
+    let tabs = list.clone(m.tables)
+    var kept: [LsmTableRef] = []
+    var found = false
+    for i in 0..list.len(tabs)
+        if tabs[i].id == id
+            found = true
+        else
+            kept = list.push(kept, tabs[i])
+    if not found
+        return Err(lsmerror.fault(LsmNoSuchTable(id), 0 - 1))
+    Ok(LsmManifest { tables: kept, levels: m.levels, next_seq: m.next_seq, next_id: m.next_id })
 
 // `m` with a plan's inputs removed and its outputs added, in one step.
 //
@@ -182,7 +303,21 @@ pub fn remove_table(m: LsmManifest, id: Int) -> Result<LsmManifest, lsmerror.Lsm
 // ```
 pub fn apply(m: LsmManifest, p: LsmPlan,
              outputs: [LsmTableRef]) -> Result<LsmManifest, lsmerror.LsmFault> []
-    todo("lsm-nv.lsmlevel.apply")
+    let tabs = list.clone(m.tables)
+    var kept: [LsmTableRef] = []
+    for i in 0..list.len(tabs)
+        if not holds_id(p.inputs, tabs[i].id)
+            kept = list.push(kept, tabs[i])
+    var added: [LsmTableRef] = []
+    var nid = m.next_id
+    for t in outputs
+        if t.level < 0 or t.level >= m.levels
+            return Err(lsmerror.fault(LsmNoSuchLevel(t.level, m.levels), 0 - 1))
+        if t.id >= nid
+            nid = t.id + 1
+        added = list.push(added, t)
+    var merged = list.concat(kept, added)
+    Ok(LsmManifest { tables: merged, levels: m.levels, next_seq: m.next_seq, next_id: nid })
 
 // The tables at `level`, in order: by smallest key for a level whose
 // tables are disjoint, and NEWEST FIRST — highest id first — for level
@@ -200,7 +335,12 @@ pub fn apply(m: LsmManifest, p: LsmPlan,
 //     println("${list.len(lsmlevel.tables_at(lsmlevel.manifest(7), 0))}")
 // ```
 pub fn tables_at(m: LsmManifest, level: Int) -> [LsmTableRef] []
-    todo("lsm-nv.lsmlevel.tables_at")
+    let tabs = list.clone(m.tables)
+    var out: [LsmTableRef] = []
+    for i in 0..list.len(tabs)
+        if tabs[i].level == level
+            out = list.push(out, tabs[i])
+    ordered(out, is_overlapping(level))
 
 // True when `level`'s tables may overlap each other — true only for
 // level 0.
@@ -214,7 +354,7 @@ pub fn tables_at(m: LsmManifest, level: Int) -> [LsmTableRef] []
 //     println("${lsmlevel.is_overlapping(0)}")
 // ```
 pub fn is_overlapping(level: Int) -> Bool []
-    todo("lsm-nv.lsmlevel.is_overlapping")
+    level == 0
 
 // Every table at `level` whose range holds `key`.
 //
@@ -231,7 +371,12 @@ pub fn is_overlapping(level: Int) -> Bool []
 //     println("${list.len(lsmlevel.tables_holding(lsmlevel.manifest(7), 0, []))}")
 // ```
 pub fn tables_holding(m: LsmManifest, level: Int, key: [u8]) -> [LsmTableRef] []
-    todo("lsm-nv.lsmlevel.tables_holding")
+    let es = tables_at(m, level)
+    var out: [LsmTableRef] = []
+    for i in 0..list.len(es)
+        if lsmmem.range_holds(es[i].keys, key)
+            out = list.push(out, es[i])
+    out
 
 // Every table in the whole store that could hold `key`, in the order a
 // read must consult them: level 0 newest first, then one per deeper
@@ -248,7 +393,14 @@ pub fn tables_holding(m: LsmManifest, level: Int, key: [u8]) -> [LsmTableRef] []
 //     println("${list.len(lsmlevel.read_path(lsmlevel.manifest(7), []))}")
 // ```
 pub fn read_path(m: LsmManifest, key: [u8]) -> [LsmTableRef] []
-    todo("lsm-nv.lsmlevel.read_path")
+    var out = tables_holding(m, 0, key)
+    var lv = 1
+    while lv < m.levels
+        let es = tables_holding(m, lv, key)
+        if list.len(es) > 0
+            out = list.push(out, es[0])
+        lv = lv + 1
+    out
 
 // How many bytes `level` holds.
 //
@@ -259,7 +411,12 @@ pub fn read_path(m: LsmManifest, key: [u8]) -> [LsmTableRef] []
 //     println("${lsmlevel.level_bytes(lsmlevel.manifest(7), 1)}")
 // ```
 pub fn level_bytes(m: LsmManifest, level: Int) -> Int []
-    todo("lsm-nv.lsmlevel.level_bytes")
+    let tabs = list.clone(m.tables)
+    var total = 0
+    for i in 0..list.len(tabs)
+        if tabs[i].level == level
+            total = total + tabs[i].bytes
+    total
 
 // How many bytes `level` is allowed: `o.base_level_bytes` times
 // `o.level_multiplier` to the power of `level - 1`, and `0` for level
@@ -273,7 +430,14 @@ pub fn level_bytes(m: LsmManifest, level: Int) -> Int []
 //     println("${lsmlevel.level_budget(1, lsmmem.default_options())}")
 // ```
 pub fn level_budget(level: Int, o: lsmmem.LsmOptions) -> Int []
-    todo("lsm-nv.lsmlevel.level_budget")
+    if level <= 0
+        return 0
+    var b = o.base_level_bytes
+    var i = 1
+    while i < level
+        b = b * o.level_multiplier
+        i = i + 1
+    b
 
 // How far past its budget `level` is, as a ratio times 1000 — so 1500
 // means half again over.  Zero for a level within budget.
@@ -291,7 +455,13 @@ pub fn level_budget(level: Int, o: lsmmem.LsmOptions) -> Int []
 //     println("${lsmlevel.level_pressure(m, 1, lsmmem.default_options())}")
 // ```
 pub fn level_pressure(m: LsmManifest, level: Int, o: lsmmem.LsmOptions) -> Int []
-    todo("lsm-nv.lsmlevel.level_pressure")
+    let budget = level_budget(level, o)
+    if budget <= 0
+        return 0
+    let held = level_bytes(m, level)
+    if held <= budget
+        return 0
+    held * 1000 / budget
 
 // ── the planner ──────────────────────────────────────────────────────
 
@@ -312,7 +482,7 @@ pub fn level_pressure(m: LsmManifest, level: Int, o: lsmmem.LsmOptions) -> Int [
 //     println("${list.len(p.inputs)}")
 // ```
 pub fn pick(m: LsmManifest, o: lsmmem.LsmOptions) -> LsmPlan []
-    todo("lsm-nv.lsmlevel.pick")
+    pick_with(m, o, m.next_seq)
 
 // The plan `pick` would give, with a snapshot boundary set.
 //
@@ -329,7 +499,22 @@ pub fn pick(m: LsmManifest, o: lsmmem.LsmOptions) -> LsmPlan []
 //     println("${lsmlevel.pick_with(m, lsmmem.default_options(), 100).oldest_snapshot}")
 // ```
 pub fn pick_with(m: LsmManifest, o: lsmmem.LsmOptions, oldest_snapshot: Int) -> LsmPlan []
-    todo("lsm-nv.lsmlevel.pick_with")
+    if m.levels < 2
+        return empty_plan(m.levels)
+    if list.len(tables_at(m, 0)) >= o.l0_trigger
+        return l0_plan(m, oldest_snapshot)
+    var best: ?Int = None
+    var pressure = 0
+    var lv = 1
+    while lv < m.levels - 1
+        let pr = level_pressure(m, lv, o)
+        if pr > pressure
+            pressure = pr
+            best = Some(lv)
+        lv = lv + 1
+    match best
+        None    => empty_plan(m.levels)
+        Some(b) => level_plan(m, b, oldest_snapshot)
 
 // A plan compacting exactly the range `[from, to)` at `level` down to
 // `level + 1`.
@@ -347,7 +532,18 @@ pub fn pick_with(m: LsmManifest, o: lsmmem.LsmOptions, oldest_snapshot: Int) -> 
 // ```
 pub fn plan_range(m: LsmManifest, level: Int, from: [u8], to: [u8],
                   oldest_snapshot: Int) -> LsmPlan []
-    todo("lsm-nv.lsmlevel.plan_range")
+    var inputs: [Int] = []
+    let es = tables_at(m, level)
+    for i in 0..list.len(es)
+        if range_touches(es[i].keys, from, to)
+            inputs = list.push(inputs, es[i].id)
+    let below = tables_at(m, level + 1)
+    for j in 0..list.len(below)
+        if range_touches(below[j].keys, from, to)
+            inputs = list.push(inputs, below[j].id)
+    LsmPlan { reason: LsmReasonManual, inputs: inputs, output_level: level + 1,
+              keys: lsmmem.range(list.clone(from), list.clone(to)),
+              oldest_snapshot: oldest_snapshot, at_bottom: level + 1 == m.levels - 1 }
 
 // True when the plan has work to do.
 //
@@ -360,7 +556,7 @@ pub fn plan_range(m: LsmManifest, level: Int, from: [u8], to: [u8],
 //     println("${lsmlevel.plan_is_empty(p)}")
 // ```
 pub fn plan_is_empty(p: LsmPlan) -> Bool []
-    todo("lsm-nv.lsmlevel.plan_is_empty")
+    list.len(p.inputs) == 0
 
 // True when a merge running this plan may drop tombstones.
 //
@@ -379,7 +575,7 @@ pub fn plan_is_empty(p: LsmPlan) -> Bool []
 //     println("${lsmlevel.plan_may_drop_tombstones(p)}")
 // ```
 pub fn plan_may_drop_tombstones(p: LsmPlan) -> Bool []
-    todo("lsm-nv.lsmlevel.plan_may_drop_tombstones")
+    p.at_bottom
 
 // True when the two plans touch overlapping keys at overlapping
 // levels, so a store must not run them at once.
@@ -393,7 +589,9 @@ pub fn plan_may_drop_tombstones(p: LsmPlan) -> Bool []
 //     println("${lsmlevel.plans_conflict(p, p)}")
 // ```
 pub fn plans_conflict(a: LsmPlan, b: LsmPlan) -> Bool []
-    todo("lsm-nv.lsmlevel.plans_conflict")
+    if not levels_touch(a.output_level, b.output_level)
+        return false
+    lsmmem.ranges_overlap(a.keys, b.keys)
 
 // How many bytes the plan reads and writes between them — the write
 // amplification of running it.
@@ -411,7 +609,12 @@ pub fn plans_conflict(a: LsmPlan, b: LsmPlan) -> Bool []
 //     println("${lsmlevel.plan_bytes(m, lsmlevel.pick(m, lsmmem.default_options()))}")
 // ```
 pub fn plan_bytes(m: LsmManifest, p: LsmPlan) -> Int []
-    todo("lsm-nv.lsmlevel.plan_bytes")
+    let tabs = list.clone(m.tables)
+    var total = 0
+    for i in 0..list.len(tabs)
+        if holds_id(p.inputs, tabs[i].id)
+            total = total + tabs[i].bytes
+    total * 2
 
 // A one-line description of why the plan was picked, for a log.
 //
@@ -424,7 +627,11 @@ pub fn plan_bytes(m: LsmManifest, p: LsmPlan) -> Int []
 //     println(lsmlevel.reason_text(p.reason))
 // ```
 pub fn reason_text(r: LsmReason) -> Str []
-    todo("lsm-nv.lsmlevel.reason_text")
+    match r
+        LsmReasonL0Count        => "level 0 has reached its table trigger"
+        LsmReasonLevelBytes(lv) => "level ${lv} is over its byte budget"
+        LsmReasonTombstones(t)  => "table ${t} holds enough tombstones to be worth compacting"
+        LsmReasonManual         => "a caller asked for this range"
 
 // How many tables a read that misses the memtable must consult, worst
 // case.
@@ -441,7 +648,13 @@ pub fn reason_text(r: LsmReason) -> Str []
 //     println("${lsmlevel.read_amplification(lsmlevel.manifest(7))}")
 // ```
 pub fn read_amplification(m: LsmManifest) -> Int []
-    todo("lsm-nv.lsmlevel.read_amplification")
+    var n = list.len(tables_at(m, 0))
+    var lv = 1
+    while lv < m.levels
+        if list.len(tables_at(m, lv)) > 0
+            n = n + 1
+        lv = lv + 1
+    n
 
 // How many bytes the store holds across every level.
 //
@@ -452,4 +665,8 @@ pub fn read_amplification(m: LsmManifest) -> Int []
 //     println("${lsmlevel.total_bytes(lsmlevel.manifest(7))}")
 // ```
 pub fn total_bytes(m: LsmManifest) -> Int []
-    todo("lsm-nv.lsmlevel.total_bytes")
+    let tabs = list.clone(m.tables)
+    var total = 0
+    for t in tabs
+        total = total + t.bytes
+    total

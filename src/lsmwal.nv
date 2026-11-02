@@ -1,8 +1,6 @@
 // lsmwal.nv — the write-ahead log's record format, and the recovery
 // that stops in the right place.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE SHAPE IS pager-nv's, THE DEPENDENCY IS NOT.  pager-nv is `host`
 // and this package is `core`, so the two cannot be related by a
 // dependency; what they share is a design, and it is worth naming
@@ -100,7 +98,7 @@ pub struct LsmRecovery
 //     println("${lsmwal.header_size()}")
 // ```
 pub fn header_size() -> Int []
-    todo("lsm-nv.lsmwal.header_size")
+    24
 
 // The size of a record header, in bytes — the fixed part, before the
 // key and value.
@@ -112,7 +110,7 @@ pub fn header_size() -> Int []
 //     println("${lsmwal.record_header_size()}")
 // ```
 pub fn record_header_size() -> Int []
-    todo("lsm-nv.lsmwal.record_header_size")
+    26
 
 // A fresh header for a new generation.
 //
@@ -123,7 +121,8 @@ pub fn record_header_size() -> Int []
 //     println("${lsmwal.new_header(1, 2, 3, 100).first_seq}")
 // ```
 pub fn new_header(checkpoint_seq: Int, salt1: Int, salt2: Int, first_seq: Int) -> LsmWalHeader []
-    todo("lsm-nv.lsmwal.new_header")
+    LsmWalHeader { version: 1, checkpoint_seq: checkpoint_seq, salt1: salt1,
+                   salt2: salt2, first_seq: first_seq }
 
 // The header a checkpoint produces from the one before it: the
 // checkpoint count up by one, the salts advanced, and `first_seq` set
@@ -143,7 +142,88 @@ pub fn new_header(checkpoint_seq: Int, salt1: Int, salt2: Int, first_seq: Int) -
 //     println("${lsmwal.checkpoint(h, 200).checkpoint_seq}")
 // ```
 pub fn checkpoint(h: LsmWalHeader, first_seq: Int) -> LsmWalHeader []
-    todo("lsm-nv.lsmwal.checkpoint")
+    LsmWalHeader { version: h.version, checkpoint_seq: h.checkpoint_seq + 1,
+                   salt1: (h.salt1 * 1103515245 + 12345) & 0xFFFFFFFF,
+                   salt2: (h.salt2 * 22695477 + 12345) & 0xFFFFFFFF,
+                   first_seq: first_seq }
+
+// Append `v` as four little-endian bytes.
+//
+// A record header's fields are laid out by hand and not as varints,
+// because `record_header_size` is a constant that a caller measures
+// the room left in a log segment with before it writes anything.
+fn put_u32(var out: [u8], v: Int)
+    out = list.push(out, v & 0xFF)
+    out = list.push(out, (v >>> 8) & 0xFF)
+    out = list.push(out, (v >>> 16) & 0xFF)
+    out = list.push(out, (v >>> 24) & 0xFF)
+
+// Append `v` as one byte.
+fn put_u8(var out: [u8], v: Int)
+    out = list.push(out, v & 0xFF)
+
+// Append every byte of `bs`.
+fn put_all(var out: [u8], bs: [u8])
+    out = list.append(out, bs)
+
+// The four little-endian bytes at `at` of `buf`, as an integer.
+//
+// Written out rather than read back through `Bytes`, because a caller
+// hands this package a `[u8]` it built and there is no zero-copy view
+// of one as the other.
+fn get_u32(buf: [u8], at: Int) -> Int
+    buf[at] | (buf[at + 1] << 8) | (buf[at + 2] << 16) | (buf[at + 3] << 24)
+
+// The CRC-32C of `count` bytes of `buf` starting at `off`.
+//
+// The finished form — started, fed and closed out — which is what the
+// header and a footer carry.  The running record chain is deliberately
+// not this: it is a bare state, folded from byte to byte, so that a
+// record's checksum can be continued by the next record's.
+fn region_crc(buf: [u8], off: Int, count: Int) -> Int
+    record_crc().checksum(bytes.from_byte_list(list.slice(buf, off, off + count)))
+
+// The one-byte code a kind is stored as.
+fn kind_code(k: lsmmem.LsmKind) -> Int
+    match k
+        lsmmem.LsmPut         => 0
+        lsmmem.LsmDelete      => 1
+        lsmmem.LsmDeleteRange => 2
+
+// The kind a stored code names.
+//
+// An unknown code cannot reach here: the record's checksum covers its
+// own header, so a byte flipped in the field is caught before it is
+// read, and the codes above are the only ones this package writes.
+fn kind_of(code: Int) -> lsmmem.LsmKind
+    if code == 1
+        return lsmmem.LsmDelete
+    if code == 2
+        return lsmmem.LsmDeleteRange
+    lsmmem.LsmPut
+
+// The running checksum after a record's content.
+//
+// The four bytes the checksum itself occupies are not folded: they sit
+// inside the fixed header, between the fields it covers and the key,
+// so the chain runs over the parts in the order they mean rather than
+// in the order they are stored.  Both the writer and the reader call
+// this, which is what keeps the two in step.
+fn fold_record(running: Int, head: [u8], key: [u8], value: [u8]) -> Int
+    var state = fold_checksum(running, head)
+    state = fold_checksum(state, key)
+    fold_checksum(state, value)
+
+// How many payload bytes an entry's value field carries.
+//
+// A range tombstone's end travels in the value field rather than in a
+// field of its own: the entry has no value to lose, so the record
+// keeps the one length it already has and the two ends of the range
+// are the record's key and value.
+fn payload_len(e: lsmmem.LsmEntry) -> Int
+    if e.kind == lsmmem.LsmDeleteRange
+        return list.len(e.range_end)
+    list.len(e.value)
 
 // The header appended to `out`, with its own checksum written in.
 //
@@ -156,7 +236,15 @@ pub fn checkpoint(h: LsmWalHeader, first_seq: Int) -> LsmWalHeader []
 //     println("${list.len(lsmwal.write_header([], h))}")
 // ```
 pub fn write_header(out: [u8], h: LsmWalHeader) -> [u8] []
-    todo("lsm-nv.lsmwal.write_header")
+    var buf = list.clone(out)
+    let start = list.len(buf)
+    put_u32(var buf, h.version)
+    put_u32(var buf, h.checkpoint_seq)
+    put_u32(var buf, h.salt1)
+    put_u32(var buf, h.salt2)
+    put_u32(var buf, h.first_seq)
+    put_u32(var buf, region_crc(buf, start, 20))
+    buf
 
 // The header read back, with its checksum checked.
 //
@@ -169,7 +257,18 @@ pub fn write_header(out: [u8], h: LsmWalHeader) -> [u8] []
 //         Err(_) => println("not a log")
 // ```
 pub fn read_header(bytes: [u8]) -> Result<LsmWalHeader, lsmerror.LsmFault> []
-    todo("lsm-nv.lsmwal.read_header")
+    if list.len(bytes) < header_size()
+        return Err(lsmerror.fault(LsmShort(header_size(), list.len(bytes)), 0 - 1))
+    let want = region_crc(bytes, 0, 20)
+    let got = get_u32(bytes, 20)
+    if want != got
+        return Err(lsmerror.fault(LsmBadFooterCrc(want, got), 0 - 1))
+    let version = get_u32(bytes, 0)
+    if version != 1
+        return Err(lsmerror.fault(LsmBadVersion(version, 1), 0 - 1))
+    Ok(LsmWalHeader { version: version, checkpoint_seq: get_u32(bytes, 4),
+                      salt1: get_u32(bytes, 8), salt2: get_u32(bytes, 12),
+                      first_seq: get_u32(bytes, 16) })
 
 // One entry appended to `out` as a record, given the running checksum
 // before it.
@@ -193,7 +292,34 @@ pub fn read_header(bytes: [u8]) -> Result<LsmWalHeader, lsmerror.LsmFault> []
 // ```
 pub fn write_record(out: [u8], h: LsmWalHeader, e: lsmmem.LsmEntry, commit: Bool,
                     running: Int) -> Result<LsmWalWritten, lsmerror.LsmFault> []
-    todo("lsm-nv.lsmwal.write_record")
+    var payload = list.clone(e.value)
+    if e.kind == lsmmem.LsmDeleteRange
+        payload = list.clone(e.range_end)
+    var flag = 0
+    if commit
+        flag = 1
+    // Built head-first so the checksum the record carries is the one
+    // the header's own fields and the payload fold to, in that order.
+    var head: [u8] = []
+    put_u32(var head, e.seq)
+    put_u8(var head, kind_code(e.kind))
+    put_u32(var head, list.len(e.key))
+    put_u32(var head, list.len(payload))
+    put_u32(var head, h.salt1)
+    put_u32(var head, h.salt2)
+    put_u8(var head, flag)
+    let sum = fold_record(running, head, e.key, payload)
+    var buf = list.clone(out)
+    put_all(var buf, head)
+    put_u32(var buf, sum)
+    put_all(var buf, e.key)
+    put_all(var buf, payload)
+    // The running value after this record is the checksum it carries,
+    // and not a fold over the whole record including that field:
+    // folding a CRC state's own four bytes back into it zeroes it, so
+    // a chain kept that way would be zero after every record and would
+    // detect nothing.
+    Ok(LsmWalWritten { bytes: buf, running: sum })
 
 // What a record write produced.
 pub struct LsmWalWritten
@@ -223,7 +349,20 @@ pub struct LsmWalWritten
 // ```
 pub fn write_batch(out: [u8], h: LsmWalHeader, es: [lsmmem.LsmEntry],
                    running: Int) -> Result<LsmWalWritten, lsmerror.LsmFault> []
-    todo("lsm-nv.lsmwal.write_batch")
+    var buf = list.clone(out)
+    var sum = running
+    var i = 0
+    while i < list.len(es)
+        let last = i == list.len(es) - 1
+        match write_record(buf, h, es[i], last, sum)
+            Err(f) =>
+                // cov: skip — write_record has no failure path, so this arm is unreachable
+                return Err(f)
+            Ok(w)  =>
+                buf = w.bytes[:]
+                sum = w.running
+        i = i + 1
+    Ok(LsmWalWritten { bytes: buf, running: sum })
 
 // How many bytes `write_batch` will append, without appending them.
 //
@@ -237,9 +376,60 @@ pub fn write_batch(out: [u8], h: LsmWalHeader, es: [lsmmem.LsmEntry],
 //     println("${lsmwal.batch_len([])}")
 // ```
 pub fn batch_len(es: [lsmmem.LsmEntry]) -> Int []
-    todo("lsm-nv.lsmwal.batch_len")
+    var total = 0
+    for e in es
+        total = total + record_header_size() + list.len(e.key) + payload_len(e)
+    total
 
 // ── recovery ─────────────────────────────────────────────────────────
+
+// One record read at `at`, with the running checksum before it known.
+//
+// The running value is an argument rather than something derived here
+// because deriving it is a walk from the front of the buffer: a log is
+// variable-length records and a cumulative chain has no random access
+// into it.  `replay` carries the value forward and `read_record` walks
+// once, for a caller that wants one record rather than a recovery.
+fn read_at(buf: [u8], h: LsmWalHeader, at: Int,
+           running: Int) -> Result<LsmWalRecord, lsmerror.LsmFault> []
+    if list.len(buf) < at + record_header_size()
+        return Err(lsmerror.fault(LsmWalTorn(at), 0 - 1))
+    let key_len = get_u32(buf, at + 5)
+    let value_len = get_u32(buf, at + 9)
+    let total = record_header_size() + key_len + value_len
+    if list.len(buf) < at + total
+        return Err(lsmerror.fault(LsmWalTorn(at), 0 - 1))
+    let head = list.slice(buf, at, at + record_header_size() - 4)
+    let k0 = at + record_header_size()
+    let key = list.slice(buf, k0, k0 + key_len)
+    let value = list.slice(buf, k0 + key_len, k0 + key_len + value_len)
+    let stored = get_u32(buf, at + record_header_size() - 4)
+    if fold_record(running, head, key, value) != stored
+        return Err(lsmerror.fault(LsmWalTorn(at), 0 - 1))
+    let rec = LsmWalRecord { seq: get_u32(buf, at), kind: kind_of(buf[at + 4]),
+                             key_len: key_len, value_len: value_len,
+                             salt1: get_u32(buf, at + 13),
+                             salt2: get_u32(buf, at + 17),
+                             commit: buf[at + 21] != 0, checksum: stored }
+    // Checked after the checksum, because a stale record's bytes are
+    // intact: it is the generation, not the encoding, that has moved
+    // on, and reporting it as torn would name the wrong thing.
+    if not is_current(rec, h)
+        return Err(lsmerror.fault(LsmWalStale(at), 0 - 1))
+    Ok(rec)
+
+// The running checksum after every record that ends at `at`.
+//
+// A walk, so a caller that is reading a run of records keeps the
+// running value it already has rather than calling this per record.
+fn running_at(buf: [u8], h: LsmWalHeader, at: Int) -> Result<Int, lsmerror.LsmFault> []
+    var state = 0
+    var pos = 0
+    while pos < at
+        let rec = read_at(buf, h, pos, state)!
+        state = rec.checksum
+        pos = pos + record_header_size() + rec.key_len + rec.value_len
+    Ok(state)
 
 // A recovery starting from a log's header.
 //
@@ -251,7 +441,29 @@ pub fn batch_len(es: [lsmmem.LsmEntry]) -> Int []
 //     println("${lsmwal.recovery(h).committed_at}")
 // ```
 pub fn recovery(h: LsmWalHeader) -> LsmRecovery []
-    todo("lsm-nv.lsmwal.recovery")
+    LsmRecovery { header: h, entries: [], committed_at: 0, committed_seq: 0,
+                  stopped: None }
+
+// The entry a record that `read_record` already accepted at `at`
+// carries.
+//
+// It takes the checked header rather than reading one, so that the key
+// and value can only be lifted out of bytes a caller has been told are
+// a whole record — a walk that read them first would slice past the
+// end of a torn one.
+fn entry_at(buf: [u8], rec: LsmWalRecord, at: Int) -> lsmmem.LsmEntry
+    let k0 = at + record_header_size()
+    let key = list.slice(buf, k0, k0 + rec.key_len)
+    let v0 = k0 + rec.key_len
+    let payload = list.slice(buf, v0, v0 + rec.value_len)
+    // Built through the constructors the memtable uses, so that the
+    // entry a recovery hands back is the same shape as the one that
+    // was logged, `range_end` included.
+    if rec.kind == lsmmem.LsmDelete
+        return lsmmem.tombstone(key, rec.seq)
+    if rec.kind == lsmmem.LsmDeleteRange
+        return lsmmem.range_tombstone(key, payload, rec.seq)
+    lsmmem.put(key, payload, rec.seq)
 
 // `r` advanced over as many records as `bytes` holds, starting at
 // `at`.
@@ -270,7 +482,51 @@ pub fn recovery(h: LsmWalHeader) -> LsmRecovery []
 //     println("${lsmwal.replay(lsmwal.recovery(h), 0, []).committed_at}")
 // ```
 pub fn replay(r: LsmRecovery, at: Int, bytes: [u8]) -> LsmRecovery []
-    todo("lsm-nv.lsmwal.replay")
+    var entries: [lsmmem.LsmEntry] = []
+    var pending: [lsmmem.LsmEntry] = []
+    var pos = at
+    var sum = 0
+    var committed_at = r.committed_at
+    var committed_seq = r.committed_seq
+    var stopped: ?lsmerror.LsmFaultKind = r.stopped
+    // The walk is a fold over the buffer from `at`, not an append to
+    // what `r` already holds, so feeding the same offset with more
+    // bytes re-derives the same answer instead of counting a batch
+    // twice.  A batch is durable when its last record is; the entries
+    // of one that never committed are dropped even though they were
+    // read and are long since gone from `pending`.
+    if at > 0 and stopped == None
+        match running_at(bytes, r.header, at)
+            Err(f) =>
+                stopped = Some(f.kind)
+            Ok(s)  =>
+                sum = s
+    loop
+        if stopped != None
+            break
+        if pos >= list.len(bytes)
+            break
+        if list.len(bytes) - pos < record_header_size()
+            stopped = Some(LsmWalTorn(pos))
+            break
+        match read_at(bytes, r.header, pos, sum)
+            Err(f)  =>
+                stopped = Some(f.kind)
+                break
+            Ok(rec) =>
+                let e = entry_at(bytes, rec, pos)
+                if rec.commit
+                    entries = list.append(entries, pending)
+                    entries = list.push(entries, e)
+                    committed_at = pos + record_header_size() + rec.key_len + rec.value_len
+                    committed_seq = rec.seq
+                    pending = []
+                else
+                    pending = list.push(pending, e)
+                sum = rec.checksum
+                pos = pos + record_header_size() + rec.key_len + rec.value_len
+    LsmRecovery { header: r.header, entries: entries, committed_at: committed_at,
+                  committed_seq: committed_seq, stopped: stopped }
 
 // True when the recovery has stopped — a torn tail, a stale
 // generation, or a fault.
@@ -283,7 +539,7 @@ pub fn replay(r: LsmRecovery, at: Int, bytes: [u8]) -> LsmRecovery []
 //     println("${lsmwal.is_done(lsmwal.recovery(h))}")
 // ```
 pub fn is_done(r: LsmRecovery) -> Bool []
-    todo("lsm-nv.lsmwal.is_done")
+    r.stopped != None
 
 // The entries of every COMMITTED batch, in log order.
 //
@@ -300,7 +556,7 @@ pub fn is_done(r: LsmRecovery) -> Bool []
 //     println("${list.len(lsmwal.committed(lsmwal.recovery(h)))}")
 // ```
 pub fn committed(r: LsmRecovery) -> [lsmmem.LsmEntry] []
-    todo("lsm-nv.lsmwal.committed")
+    list.clone(r.entries)
 
 // Why the recovery stopped, or `None` while it is still going.
 //
@@ -318,7 +574,7 @@ pub fn committed(r: LsmRecovery) -> [lsmmem.LsmEntry] []
 //         None    => println("still going")
 // ```
 pub fn stopped_by(r: LsmRecovery) -> ?lsmerror.LsmFaultKind []
-    todo("lsm-nv.lsmwal.stopped_by")
+    r.stopped
 
 // The byte offset a store truncates the log to after recovery: the end
 // of the last committed batch.
@@ -331,7 +587,7 @@ pub fn stopped_by(r: LsmRecovery) -> ?lsmerror.LsmFaultKind []
 //     println("${lsmwal.truncate_to(lsmwal.recovery(h))}")
 // ```
 pub fn truncate_to(r: LsmRecovery) -> Int []
-    todo("lsm-nv.lsmwal.truncate_to")
+    r.committed_at
 
 // The checksum this log uses: crc-nv's CRC-32C, the same one
 // `lsmsst.block_crc` uses.
@@ -343,7 +599,7 @@ pub fn truncate_to(r: LsmRecovery) -> Int []
 //     println("${lsmwal.record_crc().width}")
 // ```
 pub fn record_crc() -> crc.Crc []
-    todo("lsm-nv.lsmwal.record_crc")
+    crc.crc32c()
 
 // The running checksum after folding `bytes` into `running`.
 //
@@ -359,7 +615,11 @@ pub fn record_crc() -> crc.Crc []
 //     println("${lsmwal.fold_checksum(0, [])}")
 // ```
 pub fn fold_checksum(running: Int, bytes: [u8]) -> Int []
-    todo("lsm-nv.lsmwal.fold_checksum")
+    let algo = record_crc()
+    var state = running
+    for b in bytes
+        state = algo.step(state, b)
+    state
 
 // True when `r`'s salts match the log header's.
 //
@@ -378,7 +638,7 @@ pub fn fold_checksum(running: Int, bytes: [u8]) -> Int []
 //         Err(_)  => println("torn")
 // ```
 pub fn is_current(r: LsmWalRecord, h: LsmWalHeader) -> Bool []
-    todo("lsm-nv.lsmwal.is_current")
+    r.salt1 == h.salt1 and r.salt2 == h.salt2
 
 // One record read at `at`, with its checksum and generation checked.
 //
@@ -396,4 +656,5 @@ pub fn is_current(r: LsmWalRecord, h: LsmWalHeader) -> Bool []
 // ```
 pub fn read_record(bytes: [u8], h: LsmWalHeader,
                    at: Int) -> Result<LsmWalRecord, lsmerror.LsmFault> []
-    todo("lsm-nv.lsmwal.read_record")
+    let before = running_at(bytes, h, at)!
+    read_at(bytes, h, at, before)

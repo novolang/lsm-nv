@@ -1,15 +1,10 @@
 [package]
 name        = "lsm-nv"
-version     = "0.0.3"
-description = "A log-structured merge tree as arithmetic over blocks the caller stores: a sorted memtable, an SSTable format with blocks, an index, a bloom filter and a crc-nv footer written into a caller's buffer, a reader that asks for byte ranges instead of reading them, a manifest of levels with a compaction planner, a merge iterator fed by the caller, and a write-ahead log whose recovery stops in the right place.  Interface only — every body is a todo()."
+version     = "0.1.0"
+description = "A log-structured merge tree as arithmetic over blocks the caller stores: a sorted memtable, an SSTable format with blocks, an index, a bloom filter and a crc-nv footer written into a caller's buffer, a reader that asks for byte ranges instead of reading them, a manifest of levels with a compaction planner, a merge iterator fed by the caller, and a write-ahead log whose recovery stops in the right place."
 license     = "Apache-2.0"
 
-# An INTERFACE release: every `pub fn` body is a `todo()`, so the
-# signatures and the effect rows are published and nothing is
-# implemented.  `novo pkg publish` recognises the shape and requires
-# both the draft stability and the 0.0.x version; the first
-# implementation is the 0.1.0 published over it.
-stability   = "draft"
+stability   = "experimental"
 
 # `core`, and it is the half of a storage engine that can be.  Nothing
 # here opens a file, syncs one, takes a lock or starts a thread: a
@@ -37,7 +32,7 @@ category    = "databases"
 tags        = ["lsm", "sstable", "leveldb", "rocksdb", "storage-engine", "compaction", "wal", "sans-io"]
 repository  = "https://github.com/novolang/lsm-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.8.9"
+novo        = ">= 0.20.2"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.
@@ -75,4 +70,4 @@ novo        = ">= 0.8.9"
 # RANGES, and one enum covering both would have a field that is
 # meaningless in half its uses.
 crc-nv    = "^0.1.4"
-varint-nv = "^0.1.4"
+varint-nv = "^0.1.8"

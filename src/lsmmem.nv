@@ -1,8 +1,6 @@
 // lsmmem.nv — an entry, the order every other module agrees on, and
 // the memtable as a sorted value.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE ORDER IS THE LOAD-BEARING INTERFACE OF THE WHOLE PACKAGE, and
 // it is one comparator: **by key ASCENDING, then by sequence number
 // DESCENDING.**  `compare_entries` is that rule, it is public, and
@@ -136,7 +134,9 @@ pub struct LsmOptions
 //     println("${lsmmem.default_options().block_bytes}")
 // ```
 pub fn default_options() -> LsmOptions []
-    todo("lsm-nv.lsmmem.default_options")
+    LsmOptions { memtable_bytes: 4194304, block_bytes: 4096, restart_interval: 16,
+                 bloom_bits_per_key: 10, max_key_len: 64, max_value_len: 4194304,
+                 l0_trigger: 4, level_multiplier: 10, base_level_bytes: 67108864 }
 
 // ── the order ────────────────────────────────────────────────────────
 
@@ -155,7 +155,14 @@ pub fn default_options() -> LsmOptions []
 //     println("${lsmmem.compare_entries(e, e)}")
 // ```
 pub fn compare_entries(a: LsmEntry, b: LsmEntry) -> Int []
-    todo("lsm-nv.lsmmem.compare_entries")
+    let by_key = compare_keys(a.key, b.key)
+    if by_key != 0
+        return by_key
+    if a.seq > b.seq
+        return 0 - 1
+    if a.seq < b.seq
+        return 1
+    0
 
 // `a` and `b` as `-1`, `0`, `1`, comparing bytes unsigned and
 // shorter-is-less on a prefix.
@@ -172,7 +179,18 @@ pub fn compare_entries(a: LsmEntry, b: LsmEntry) -> Int []
 //     println("${lsmmem.compare_keys([], [])}")
 // ```
 pub fn compare_keys(a: [u8], b: [u8]) -> Int []
-    todo("lsm-nv.lsmmem.compare_keys")
+    var i = 0
+    while i < list.len(a) and i < list.len(b)
+        if a[i] < b[i]
+            return 0 - 1
+        if a[i] > b[i]
+            return 1
+        i = i + 1
+    if list.len(a) < list.len(b)
+        return 0 - 1
+    if list.len(a) > list.len(b)
+        return 1
+    0
 
 // True when `a` and `b` are the same bytes.
 //
@@ -183,7 +201,7 @@ pub fn compare_keys(a: [u8], b: [u8]) -> Int []
 //     println("${lsmmem.keys_eq([], [])}")
 // ```
 pub fn keys_eq(a: [u8], b: [u8]) -> Bool []
-    todo("lsm-nv.lsmmem.keys_eq")
+    compare_keys(a, b) == 0
 
 // The shortest key that sorts after every key with prefix `p` — `p`
 // with its last non-`0xFF` byte incremented and everything after it
@@ -202,7 +220,15 @@ pub fn keys_eq(a: [u8], b: [u8]) -> Bool []
 //     println("${list.len(lsmmem.prefix_end([]))}")
 // ```
 pub fn prefix_end(p: [u8]) -> [u8] []
-    todo("lsm-nv.lsmmem.prefix_end")
+    var i = list.len(p)
+    while i > 0
+        let last = p[i - 1]
+        if last != 255
+            var out = list.slice(p, 0, i - 1)
+            out = list.push(out, last + 1)
+            return out
+        i = i - 1
+    []
 
 // The shortest key that is `>= a` and `< b`, for an index entry.
 //
@@ -220,7 +246,22 @@ pub fn prefix_end(p: [u8]) -> [u8] []
 //     println("${list.len(lsmmem.separator([], []))}")
 // ```
 pub fn separator(a: [u8], b: [u8]) -> [u8] []
-    todo("lsm-nv.lsmmem.separator")
+    // One being a prefix of the other leaves nothing between them: the
+    // shortest key that still sorts after `a` is `a` itself.
+    var i = 0
+    while i < list.len(a) and i < list.len(b)
+        if a[i] != b[i]
+            break
+        i = i + 1
+    if i >= list.len(a) or i >= list.len(b)
+        return []
+    if a[i] > b[i]
+        return []
+    var out = list.slice(a, 0, i)
+    out = list.push(out, a[i] + 1)
+    if compare_keys(out, b) >= 0
+        return []
+    out
 
 // ── entries ──────────────────────────────────────────────────────────
 
@@ -233,7 +274,7 @@ pub fn separator(a: [u8], b: [u8]) -> [u8] []
 //     println("${lsmmem.put([], [], 7).seq}")
 // ```
 pub fn put(key: [u8], value: [u8], seq: Int) -> LsmEntry []
-    todo("lsm-nv.lsmmem.put")
+    LsmEntry { key: key, value: value, seq: seq, kind: LsmPut, range_end: [] }
 
 // A tombstone.
 //
@@ -244,7 +285,7 @@ pub fn put(key: [u8], value: [u8], seq: Int) -> LsmEntry []
 //     println("${lsmmem.tombstone([], 7).seq}")
 // ```
 pub fn tombstone(key: [u8], seq: Int) -> LsmEntry []
-    todo("lsm-nv.lsmmem.tombstone")
+    LsmEntry { key: key, value: [], seq: seq, kind: LsmDelete, range_end: [] }
 
 // A range tombstone covering `[from, to)`.
 //
@@ -258,7 +299,7 @@ pub fn tombstone(key: [u8], seq: Int) -> LsmEntry []
 //     println("${lsmmem.range_tombstone([], [], 7).seq}")
 // ```
 pub fn range_tombstone(from: [u8], to: [u8], seq: Int) -> LsmEntry []
-    todo("lsm-nv.lsmmem.range_tombstone")
+    LsmEntry { key: from, value: [], seq: seq, kind: LsmDeleteRange, range_end: to }
 
 // True when `e` removes rather than sets.
 //
@@ -269,7 +310,7 @@ pub fn range_tombstone(from: [u8], to: [u8], seq: Int) -> LsmEntry []
 //     println("${lsmmem.is_tombstone(lsmmem.tombstone([], 1))}")
 // ```
 pub fn is_tombstone(e: LsmEntry) -> Bool []
-    todo("lsm-nv.lsmmem.is_tombstone")
+    e.kind != LsmPut
 
 // True when `e` is a range tombstone covering `key`.
 //
@@ -280,7 +321,13 @@ pub fn is_tombstone(e: LsmEntry) -> Bool []
 //     println("${lsmmem.range_covers(lsmmem.range_tombstone([], [], 1), [])}")
 // ```
 pub fn range_covers(e: LsmEntry, key: [u8]) -> Bool []
-    todo("lsm-nv.lsmmem.range_covers")
+    if e.kind != LsmDeleteRange
+        return false
+    if compare_keys(e.key, key) > 0
+        return false
+    if list.len(e.range_end) == 0
+        return true
+    compare_keys(key, e.range_end) < 0
 
 // How many bytes `e` occupies in a memtable's accounting: its key, its
 // value, its range end, and the fixed overhead of a sequence number
@@ -293,7 +340,9 @@ pub fn range_covers(e: LsmEntry, key: [u8]) -> Bool []
 //     println("${lsmmem.entry_bytes(lsmmem.put([], [], 1))}")
 // ```
 pub fn entry_bytes(e: LsmEntry) -> Int []
-    todo("lsm-nv.lsmmem.entry_bytes")
+    // The trailing nine are the fixed overhead the signature names: an
+    // eight-byte sequence number and a one-byte kind.
+    list.len(e.key) + list.len(e.value) + list.len(e.range_end) + 9
 
 // ── the memtable ─────────────────────────────────────────────────────
 
@@ -306,7 +355,23 @@ pub fn entry_bytes(e: LsmEntry) -> Int []
 //     println("${lsmmem.memtable().bytes}")
 // ```
 pub fn memtable() -> LsmMemtable []
-    todo("lsm-nv.lsmmem.memtable")
+    LsmMemtable { entries: [], bytes: 0, max_seq: 0, min_seq: 0, frozen: false }
+
+// Sort a batch into `compare_entries` order.
+//
+// A batch arrives in whatever order the caller wrote it, and the merge
+// that follows needs both lists ordered; sorting one entry at a time
+// into the memtable would walk it once per entry instead.
+fn order_entries(es: [LsmEntry]) -> [LsmEntry]
+    var out = list.clone(es)
+    for i in 1..list.len(out)
+        let held = out[i]
+        var j = i
+        while j > 0 and compare_entries(out[j - 1], held) > 0
+            out[j] = out[j - 1]
+            j = j - 1
+        out[j] = held
+    out
 
 // `m` with `e` inserted in order.
 //
@@ -324,7 +389,7 @@ pub fn memtable() -> LsmMemtable []
 //         Err(_) => println("frozen")
 // ```
 pub fn insert(m: LsmMemtable, e: LsmEntry) -> Result<LsmMemtable, lsmerror.LsmFault> []
-    todo("lsm-nv.lsmmem.insert")
+    insert_batch(m, [e])
 
 // `m` with every entry in `es` inserted, in one pass.
 //
@@ -341,7 +406,56 @@ pub fn insert(m: LsmMemtable, e: LsmEntry) -> Result<LsmMemtable, lsmerror.LsmFa
 //         Err(_) => println("frozen")
 // ```
 pub fn insert_batch(m: LsmMemtable, es: [LsmEntry]) -> Result<LsmMemtable, lsmerror.LsmFault> []
-    todo("lsm-nv.lsmmem.insert_batch")
+    if m.frozen
+        return Err(lsmerror.fault(LsmMemtableFrozen, 0 - 1))
+    for e in es
+        if list.len(e.key) == 0
+            return Err(lsmerror.fault(LsmEmptyKey, 0 - 1))
+    if list.len(es) == 0
+        return Ok(m)
+    let ordered = order_entries(es)
+    let old = m.entries
+    var out: [LsmEntry] = []
+    // Not named `bytes`: a stdlib module is read by that name, and a
+    // local of it hides the module inside this body [W0002].
+    var held_bytes = m.bytes
+    var i = 0
+    var j = 0
+    while i < list.len(old) and j < list.len(ordered)
+        let was = old[i]
+        let add = ordered[j]
+        let order = compare_entries(was, add)
+        if order < 0
+            out = list.push(out, was)
+            i = i + 1
+        elif order > 0
+            out = list.push(out, add)
+            held_bytes = held_bytes + entry_bytes(add)
+            j = j + 1
+        else
+            // The same key at the same sequence number: a replay of a
+            // record already in the table, so it replaces rather than
+            // appears twice.
+            out = list.push(out, add)
+            held_bytes = held_bytes - entry_bytes(was) + entry_bytes(add)
+            i = i + 1
+            j = j + 1
+    out = list.append(out, old[i:])
+    let rest = ordered[j:]
+    out = list.append(out, rest)
+    held_bytes = held_bytes + list.fold(rest, (acc, e) => acc + entry_bytes(e), 0)
+    var min_seq = 0
+    var max_seq = 0
+    if list.len(out) > 0
+        min_seq = out[0].seq
+        max_seq = out[0].seq
+        for e in out
+            if e.seq < min_seq
+                min_seq = e.seq
+            if e.seq > max_seq
+                max_seq = e.seq
+    Ok(LsmMemtable { entries: out, bytes: held_bytes, max_seq: max_seq,
+                     min_seq: min_seq, frozen: false })
 
 // The newest entry for `key` at or before `at_seq`, or `None`.
 //
@@ -364,7 +478,19 @@ pub fn insert_batch(m: LsmMemtable, es: [LsmEntry]) -> Result<LsmMemtable, lsmer
 //         None    => println("not here")
 // ```
 pub fn get(m: LsmMemtable, key: [u8], at_seq: Int) -> ?LsmEntry []
-    todo("lsm-nv.lsmmem.get")
+    // The memtable is read through its own field on each step rather
+    // than through a name bound to it: an answer holding an element of
+    // the binding has been seen to corrupt the table on a later call.
+    var i = 0
+    while i < list.len(m.entries)
+        if compare_keys(m.entries[i].key, key) > 0
+            return None
+        // The entries for one key are in descending sequence order, so
+        // the first one inside the snapshot is the newest one.
+        if keys_eq(m.entries[i].key, key) and m.entries[i].seq <= at_seq
+            return Some(m.entries[i])
+        i = i + 1
+    None
 
 // Every entry in `[from, to)` at or before `at_seq`, newest version of
 // each key first, in key order.
@@ -379,7 +505,16 @@ pub fn get(m: LsmMemtable, key: [u8], at_seq: Int) -> ?LsmEntry []
 //     println("${list.len(lsmmem.scan(lsmmem.memtable(), [], [], 99))}")
 // ```
 pub fn scan(m: LsmMemtable, from: [u8], to: [u8], at_seq: Int) -> [LsmEntry] []
-    todo("lsm-nv.lsmmem.scan")
+    var out: [LsmEntry] = []
+    for e in m.entries
+        if compare_keys(e.key, from) < 0
+            continue
+        if list.len(to) > 0 and compare_keys(e.key, to) >= 0
+            continue
+        if e.seq > at_seq
+            continue
+        out = list.push(out, e)
+    out
 
 // True when `m` has reached `o.memtable_bytes`.
 //
@@ -390,7 +525,7 @@ pub fn scan(m: LsmMemtable, from: [u8], to: [u8], at_seq: Int) -> [LsmEntry] []
 //     println("${lsmmem.should_flush(lsmmem.memtable(), lsmmem.default_options())}")
 // ```
 pub fn should_flush(m: LsmMemtable, o: LsmOptions) -> Bool []
-    todo("lsm-nv.lsmmem.should_flush")
+    m.bytes >= o.memtable_bytes
 
 // `m` frozen: no further writes, contents fixed for a flush.
 //
@@ -405,7 +540,8 @@ pub fn should_flush(m: LsmMemtable, o: LsmOptions) -> Bool []
 //     println("${lsmmem.freeze(lsmmem.memtable()).frozen}")
 // ```
 pub fn freeze(m: LsmMemtable) -> LsmMemtable []
-    todo("lsm-nv.lsmmem.freeze")
+    LsmMemtable { entries: m.entries, bytes: m.bytes, max_seq: m.max_seq,
+                  min_seq: m.min_seq, frozen: true }
 
 // Every entry in `m`, in `compare_entries` order.
 //
@@ -420,7 +556,7 @@ pub fn freeze(m: LsmMemtable) -> LsmMemtable []
 //     println("${list.len(lsmmem.entries(lsmmem.memtable()))}")
 // ```
 pub fn entries(m: LsmMemtable) -> [LsmEntry] []
-    todo("lsm-nv.lsmmem.entries")
+    list.clone(m.entries)
 
 // How many entries `m` holds, versions included.
 //
@@ -431,7 +567,7 @@ pub fn entries(m: LsmMemtable) -> [LsmEntry] []
 //     println("${lsmmem.count(lsmmem.memtable())}")
 // ```
 pub fn count(m: LsmMemtable) -> Int []
-    todo("lsm-nv.lsmmem.count")
+    list.len(m.entries)
 
 // The smallest and largest keys in `m`, or two empty keys when it is
 // empty.
@@ -448,7 +584,11 @@ pub fn count(m: LsmMemtable) -> Int []
 //     println("${list.len(r.smallest)}")
 // ```
 pub fn key_range(m: LsmMemtable) -> LsmRange []
-    todo("lsm-nv.lsmmem.key_range")
+    if list.len(m.entries) == 0
+        return range([], [])
+    // Read through the field rather than a name bound to it, for the
+    // reason `get` gives.
+    range(m.entries[0].key, m.entries[list.len(m.entries) - 1].key)
 
 // A span of the keyspace, both ends included.
 //
@@ -474,7 +614,7 @@ pub struct LsmRange
 //     println("${list.len(lsmmem.range([], []).smallest)}")
 // ```
 pub fn range(smallest: [u8], largest: [u8]) -> LsmRange []
-    todo("lsm-nv.lsmmem.range")
+    LsmRange { smallest: smallest, largest: largest }
 
 // True when the two ranges share a key.
 //
@@ -489,7 +629,9 @@ pub fn range(smallest: [u8], largest: [u8]) -> LsmRange []
 //     println("${lsmmem.ranges_overlap(r, r)}")
 // ```
 pub fn ranges_overlap(a: LsmRange, b: LsmRange) -> Bool []
-    todo("lsm-nv.lsmmem.ranges_overlap")
+    // Inclusive ends, so two ranges that touch at one key count: that
+    // key belongs to both tables and a reader has to look at both.
+    compare_keys(a.smallest, b.largest) <= 0 and compare_keys(b.smallest, a.largest) <= 0
 
 // The smallest range containing both.
 //
@@ -502,7 +644,13 @@ pub fn ranges_overlap(a: LsmRange, b: LsmRange) -> Bool []
 //     println("${list.len(lsmmem.ranges_union(r, r).smallest)}")
 // ```
 pub fn ranges_union(a: LsmRange, b: LsmRange) -> LsmRange []
-    todo("lsm-nv.lsmmem.ranges_union")
+    if compare_keys(b.smallest, a.smallest) < 0
+        if compare_keys(b.largest, a.largest) > 0
+            return range(b.smallest, b.largest)
+        return range(b.smallest, a.largest)
+    if compare_keys(b.largest, a.largest) > 0
+        return range(a.smallest, b.largest)
+    range(a.smallest, a.largest)
 
 // True when `r` contains `key`.
 //
@@ -513,4 +661,4 @@ pub fn ranges_union(a: LsmRange, b: LsmRange) -> LsmRange []
 //     println("${lsmmem.range_holds(lsmmem.range([], []), [])}")
 // ```
 pub fn range_holds(r: LsmRange, key: [u8]) -> Bool []
-    todo("lsm-nv.lsmmem.range_holds")
+    compare_keys(r.smallest, key) <= 0 and compare_keys(key, r.largest) <= 0

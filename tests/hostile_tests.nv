@@ -1,0 +1,57 @@
+// hostile_tests.nv — blocks whose lengths are the largest an Int holds.
+
+use std.test
+use std.list
+use std.bytes
+use varint
+use lsmsst
+
+fn le32(v: Int) -> [u8]
+    [v & 0xFF, (v >>> 8) & 0xFF, (v >>> 16) & 0xFF, (v >>> 24) & 0xFF]
+
+// A block around `body` with one restart at 0 and the checksum over it.
+fn block_of(body: [u8]) -> [u8]
+    var out = list.concat(body, le32(0))
+    out = list.concat(out, le32(1))
+    let sum = lsmsst.block_crc().checksum(bytes.from_byte_list(out))
+    list.concat(out, le32(sum))
+
+// One entry with the key and payload lengths as written.
+fn entry_of(un: Int, pl: Int, key: [u8], value: [u8]) -> [u8]
+    var out: [u8] = []
+    out = list.concat(out, bytes.to_byte_list(varint.encode(0)))
+    out = list.concat(out, bytes.to_byte_list(varint.encode(un)))
+    out = list.concat(out, bytes.to_byte_list(varint.encode(pl)))
+    out = list.concat(out, bytes.to_byte_list(varint.encode(1)))
+    out = list.push(out, 0)
+    out = list.concat(out, key)
+    list.concat(out, value)
+
+@test
+fn test_an_entry_whose_declared_lengths_are_the_largest_int_is_refused() [io]
+    let r = lsmsst.reader(1)
+    match lsmsst.decode_block(r, 0, block_of(entry_of(0x7FFFFFFFFFFFFFFF, 0x7FFFFFFFFFFFFFFF, [0x61], [0x00])))
+        Ok(_)  => test.fail("the lengths outrun the block")
+        Err(_) => ()
+    match lsmsst.decode_block(r, 0, block_of(entry_of(1, 0x7FFFFFFFFFFFFFFF, [0x61], [0x00])))
+        Ok(_)  => test.fail("the payload outruns the block")
+        Err(_) => ()
+
+@test
+fn test_a_key_longer_than_a_table_may_hold_is_refused() [io]
+    let r = lsmsst.reader(1)
+    var key: [u8] = []
+    var i = 0
+    while i < 65
+        key = list.push(key, 0x61)
+        i = i + 1
+    match lsmsst.decode_block(r, 0, block_of(entry_of(65, 0, key, [])))
+        Ok(_)  => test.fail("a key is at most 64 bytes")
+        Err(_) => ()
+
+@test
+fn test_an_honest_entry_still_decodes() [io]
+    let r = lsmsst.reader(1)
+    match lsmsst.decode_block(r, 0, block_of(entry_of(1, 1, [0x61], [0x62])))
+        Ok(es) => test.assert(list.len(es) == 1)
+        Err(_) => test.fail("the block is well formed")

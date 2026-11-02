@@ -1,8 +1,6 @@
 // lsmsst.nv — the sorted string table: a writer into a caller's
 // buffer, and a reader that asks the caller for byte ranges.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE FILE FORMAT, SMALLEST TO LARGEST
 //
 //   data block    entries, prefix-compressed against the previous key
@@ -138,8 +136,434 @@ pub struct LsmWriter
     // The lowest and highest sequence numbers seen.
     min_seq: Int
     max_seq: Int
+    // Where the open data block starts in `bytes`, or `-1` while the
+    // buffer holds no block waiting to be closed.  Kept because a
+    // block's offset is what its index entry records and nothing else
+    // in the writer remembers where it began.
+    block_at: Int
+    // The sequence number of the last entry added.  With `last_key` it
+    // is the whole of the ordering check, and a check that ran at
+    // flush time would refuse a table after a store had committed to
+    // writing it.
+    last_seq: Int
 
 // ── writing ──────────────────────────────────────────────────────────
+
+// How many bytes of a key the footer records.  A longer key is
+// refused, because the footer's copy of the smallest and largest keys
+// is what a compaction reads about a table without touching a block.
+fn key_room() -> Int []
+    64
+
+// Append `v` as four little-endian bytes.
+fn put_u32(var out: [u8], v: Int)
+    out = list.push(out, v & 0xFF)
+    out = list.push(out, (v >>> 8) & 0xFF)
+    out = list.push(out, (v >>> 16) & 0xFF)
+    out = list.push(out, (v >>> 24) & 0xFF)
+
+// Append `v` as one byte.
+fn put_u8(var out: [u8], v: Int)
+    out = list.push(out, v & 0xFF)
+
+// The four little-endian bytes at `at` of `buf`, as an integer.
+fn get_u32(buf: [u8], at: Int) -> Int
+    buf[at] | (buf[at + 1] << 8) | (buf[at + 2] << 16) | (buf[at + 3] << 24)
+
+// Append every byte of `bs`.
+fn put_all(var out: [u8], bs: [u8])
+    out = list.append(out, bs)
+
+// Append `v` in varint-nv's encoding: the one every length, offset and
+// sequence number inside a block is stored in.
+fn put_varint(var out: [u8], v: Int)
+    put_all(var out, bytes.to_byte_list(varint.encode(v)))
+
+// The byte a mutation kind is stored as.
+fn kind_code(k: lsmmem.LsmKind) -> Int
+    match k
+        lsmmem.LsmDelete      => 1
+        lsmmem.LsmDeleteRange => 2
+        _                     => 0
+
+// The mutation kind a stored byte names.
+fn kind_of(code: Int) -> lsmmem.LsmKind
+    if code == 1
+        return lsmmem.LsmDelete
+    if code == 2
+        return lsmmem.LsmDeleteRange
+    lsmmem.LsmPut
+
+// How many leading bytes `a` and `b` share.
+fn common_prefix(a: [u8], b: [u8]) -> Int
+    var i = 0
+    while i < list.len(a) and i < list.len(b)
+        if a[i] != b[i]
+            break
+        i = i + 1
+    i
+
+// The longest key a table may hold: the options' limit, and never more
+// than the footer's own room for the smallest and largest keys.
+fn key_limit(o: lsmmem.LsmOptions) -> Int
+    if o.max_key_len < key_room()
+        // cov: skip — the only options value a caller builds has the limit at the footer's room
+        return o.max_key_len
+    key_room()
+
+// How many probes one key takes at `bits_per_key` bits per key: about
+// `ln 2` probes per bit, capped at thirty, past which a filter pays
+// more work than it saves.
+fn probe_count(bits_per_key: Int) -> Int
+    var k = bits_per_key * 69 / 100
+    if k < 1
+        // cov: skip — the clamp needs fewer than two bits per key, and the only value is ten
+        k = 1
+    if k > 30
+        // cov: skip — the clamp needs more than forty-three bits per key, and the only value is ten
+        k = 30
+    k
+
+// One entry appended to a block, its key prefix-compressed to its
+// first `shared` bytes against the entry before it.
+fn encode_entry(var buf: [u8], e: lsmmem.LsmEntry, shared: Int)
+    var payload = e.value[:]
+    if e.kind == lsmmem.LsmDeleteRange
+        payload = e.range_end[:]
+    put_varint(var buf, shared)
+    put_varint(var buf, list.len(e.key) - shared)
+    put_varint(var buf, list.len(payload))
+    put_varint(var buf, e.seq)
+    put_u8(var buf, kind_code(e.kind))
+    put_all(var buf, list.slice(e.key, shared, list.len(e.key)))
+    put_all(var buf, payload)
+
+// How many bytes `e` takes in a block, prefix-compressed by `shared`
+// bytes.  What `table_len` counts with: the encoder above, sized.
+fn entry_size(e: lsmmem.LsmEntry, shared: Int) -> Int
+    var payload = list.len(e.value)
+    if e.kind == lsmmem.LsmDeleteRange
+        payload = list.len(e.range_end)
+    varint_len(shared) + varint_len(list.len(e.key) - shared) + varint_len(payload)
+        + varint_len(e.seq) + 1 + list.len(e.key) - shared + payload
+
+// How many bytes the entry at `at` occupies, its key and its payload
+// included.  A negative length is refused here because it is the one
+// way a corrupt varint could make a walk stand still.
+fn entry_span(view: Bytes, at: Int, table: Int) -> Result<Int, lsmerror.LsmFault> []
+    let sh = decode_varint(view, at)!
+    let un = decode_varint(view, at + sh.len)!
+    let pl = decode_varint(view, at + sh.len + un.len)!
+    let sq = decode_varint(view, at + sh.len + un.len + pl.len)!
+    if un.value < 0 or pl.value < 0
+        return Err(lsmerror.fault(LsmBadVarint(at), table))
+    // A key is at most `key_room()` bytes and no payload outruns the block.
+    if un.value > key_room()
+        return Err(lsmerror.fault(LsmTooLarge(un.value, key_room()), table))
+    if pl.value > bytes.len(view)
+        return Err(lsmerror.fault(LsmBadVarint(at), table))
+    Ok(sh.len + un.len + pl.len + sq.len + 1 + un.value + pl.value)
+
+// Close the block that starts at `at`: its restart array, its count and
+// its CRC, appended, and where the block now ends.
+//
+// `total` is how many entries the writer has added, so the block's own
+// entries say where its first one sits in that count — a restart falls
+// every `restart_interval` entries counted from there, and always on
+// the block's first, which is what lets a reader reconstruct the first
+// key of a block it fetched without the one before it.
+fn close_block_at(var buf: [u8], at: Int, total: Int,
+                  o: lsmmem.LsmOptions) -> Result<Int, lsmerror.LsmFault> []
+    var interval = o.restart_interval
+    if interval < 1
+        // cov: skip — the only options value a caller builds has a restart interval of sixteen
+        interval = 1
+    let view = bytes.from_byte_list(buf)
+    var pos = at
+    var n = 0
+    while pos < list.len(buf)
+        pos = pos + entry_span(view, pos, 0 - 1)!
+        n = n + 1
+    if n == 0
+        // cov: skip — both callers close a block that already holds at least one entry
+        return Err(lsmerror.fault(LsmShort(1, 0), 0 - 1))
+    let start = total - n
+    var offs: [Int] = []
+    pos = at
+    var i = 0
+    while i < n
+        if i == 0 or (start + i) % interval == 0
+            offs = list.push(offs, pos - at)
+        pos = pos + entry_span(view, pos, 0 - 1)!
+        i = i + 1
+    for x in offs
+        put_u32(var buf, x)
+    put_u32(var buf, list.len(offs))
+    put_u32(var buf, block_crc().checksum(bytes.from_byte_list(list.slice(buf, at, list.len(buf)))))
+    Ok(list.len(buf))
+
+// A whole block of `es`, appended, and how long it is.  The index
+// block is written with this, so it shares the data blocks' encoding
+// and one decoder reads both.
+fn write_block(var buf: [u8], es: [lsmmem.LsmEntry],
+               o: lsmmem.LsmOptions) -> Result<Int, lsmerror.LsmFault> []
+    let at = list.len(buf)
+    var prev: [u8] = []
+    for i in 0..list.len(es)
+        var shared = 0
+        if i % o.restart_interval != 0
+            shared = common_prefix(prev, es[i].key)
+        encode_entry(var buf, es[i], shared)
+        prev = es[i].key[:]
+    let end = close_block_at(var buf, at, list.len(es), o)!
+    Ok(end - at)
+
+// The bloom block: `entries` probes' worth of bits, the probe count and
+// a CRC.  The CRC is not decoration — a filter whose bits were damaged
+// reports absent keys present, and the one answer a filter must never
+// give is that.
+fn append_bloom(var buf: [u8], hashes: [Int], entries: Int, o: lsmmem.LsmOptions) -> Int
+    let at = list.len(buf)
+    let nbytes = bloom_bytes(entries, o)
+    let nbits = nbytes * 8
+    let k = probe_count(o.bloom_bits_per_key)
+    var z = 0
+    while z < nbytes
+        put_u8(var buf, 0)
+        z = z + 1
+    for i in 0..list.len(hashes)
+        var h = hashes[i] & 0xFFFFFFFF
+        let delta = ((h >>> 17) | ((h << 15) & 0xFFFFFFFF)) & 0xFFFFFFFF
+        var j = 0
+        while j < k
+            let bit = h % nbits
+            let by = at + bit / 8
+            buf[by] = buf[by] | (1 << (bit % 8))
+            h = (h + delta) & 0xFFFFFFFF
+            j = j + 1
+    put_u8(var buf, k)
+    put_u32(var buf, block_crc().checksum(bytes.from_byte_list(list.slice(buf, at, list.len(buf)))))
+    list.len(buf) - at
+
+// An index entry's payload: where its data block starts and how long
+// it is, CRC included.  Eight bytes, fixed, so the decoder can check it
+// rather than hope.
+fn index_payload(at: Int, len: Int) -> [u8]
+    var out: [u8] = []
+    put_u32(var out, at)
+    put_u32(var out, len)
+    out
+
+// The footer of a file nothing has been fed from yet: version 0, which
+// is what `feed` reads as "the footer has not arrived".
+fn empty_footer() -> LsmFooter []
+    LsmFooter { version: 0, index_at: 0, index_len: 0, bloom_at: 0 - 1, bloom_len: 0,
+                entries: 0, keys: lsmmem.range([], []), min_seq: 0, max_seq: 0 }
+
+// The footer, appended.  Built on its own first because its CRC covers
+// the footer and nothing before it: a second table appended to a buffer
+// that already holds one must not checksum the first.
+fn append_footer(var buf: [u8], f: LsmFooter)
+    var head: [u8] = []
+    put_u32(var head, f.version)
+    put_u32(var head, f.entries)
+    put_u32(var head, f.min_seq)
+    put_u32(var head, f.max_seq)
+    put_u32(var head, f.index_at)
+    put_u32(var head, f.index_len)
+    if f.bloom_at < 0
+        put_u32(var head, 0xFFFFFFFF)
+    else
+        put_u32(var head, f.bloom_at)
+    put_u32(var head, f.bloom_len)
+    put_u32(var head, list.len(f.keys.smallest))
+    put_u32(var head, list.len(f.keys.largest))
+    put_all(var head, f.keys.smallest)
+    var pad = key_room() - list.len(f.keys.smallest)
+    while pad > 0
+        put_u8(var head, 0)
+        pad = pad - 1
+    put_all(var head, f.keys.largest)
+    pad = key_room() - list.len(f.keys.largest)
+    while pad > 0
+        put_u8(var head, 0)
+        pad = pad - 1
+    put_u32(var head, block_crc().checksum(bytes.from_byte_list(head)))
+    put_u32(var head, magic())
+    put_all(var buf, head)
+
+// The footer the last `footer_size()` bytes of `blk` are.
+fn decode_footer(blk: [u8], table: Int) -> Result<LsmFooter, lsmerror.LsmFault> []
+    if list.len(blk) < footer_size()
+        // cov: skip — feed checks the byte count against the footer's size before it hands it over
+        return Err(lsmerror.fault(LsmShort(footer_size(), list.len(blk)), table))
+    let got = get_u32(blk, footer_size() - 4)
+    if got != magic()
+        return Err(lsmerror.fault(LsmBadMagic(got), table))
+    let want = block_crc().checksum(bytes.from_byte_list(list.slice(blk, 0, footer_size() - 8)))
+    let sum = get_u32(blk, footer_size() - 8)
+    if want != sum
+        return Err(lsmerror.fault(LsmBadFooterCrc(want, sum), table))
+    let version = get_u32(blk, 0)
+    if version != format_version()
+        return Err(lsmerror.fault(LsmBadVersion(version, format_version()), table))
+    let slen = get_u32(blk, 32)
+    let llen = get_u32(blk, 36)
+    if slen > key_room() or llen > key_room()
+        return Err(lsmerror.fault(LsmShort(key_room(), slen), table))
+    var bloom_at = get_u32(blk, 24)
+    if bloom_at == 0xFFFFFFFF
+        bloom_at = 0 - 1
+    Ok(LsmFooter { version: version, index_at: get_u32(blk, 16), index_len: get_u32(blk, 20),
+                   bloom_at: bloom_at, bloom_len: get_u32(blk, 28), entries: get_u32(blk, 4),
+                   keys: lsmmem.range(list.slice(blk, 40, 40 + slen),
+                                      list.slice(blk, 104, 104 + llen)),
+                   min_seq: get_u32(blk, 8), max_seq: get_u32(blk, 12) })
+
+// The key of the first entry of the block that starts at `at`.  The
+// first entry of a block is always a restart, so its key is on disk in
+// full and the writer never has to keep a second copy of a table's
+// smallest key.
+fn first_key_of(buf: [u8], at: Int) -> Result<[u8], lsmerror.LsmFault> []
+    let view = bytes.from_byte_list(buf)
+    let sh = decode_varint(view, at)!
+    let un = decode_varint(view, at + sh.len)!
+    let pl = decode_varint(view, at + sh.len + un.len)!
+    let sq = decode_varint(view, at + sh.len + un.len + pl.len)!
+    let k0 = at + sh.len + un.len + pl.len + sq.len + 1
+    if sh.value != 0 or un.value < 0 or k0 + un.value > list.len(buf)
+        // cov: skip — the only caller reads a block the writer built, whose first entry is a restart
+        return Err(lsmerror.fault(LsmBadVarint(at), 0 - 1))
+    Ok(list.slice(buf, k0, k0 + un.value))
+
+// The entry at `at`, with `prev` the key of the entry before it in the
+// same block.
+fn read_entry(buf: [u8], at: Int, view: Bytes, prev: [u8],
+              table: Int) -> Result<lsmmem.LsmEntry, lsmerror.LsmFault> []
+    let sh = decode_varint(view, at)!
+    let un = decode_varint(view, at + sh.len)!
+    let pl = decode_varint(view, at + sh.len + un.len)!
+    let sq = decode_varint(view, at + sh.len + un.len + pl.len)!
+    if sh.value < 0 or un.value < 0 or pl.value < 0 or sq.value < 0
+        return Err(lsmerror.fault(LsmBadVarint(at), table))
+    if sh.value > list.len(prev)
+        return Err(lsmerror.fault(LsmBadVarint(at), table))
+    let k0 = at + sh.len + un.len + pl.len + sq.len + 1
+    if k0 + un.value + pl.value > list.len(buf)
+        // cov: skip — the walk bounds the same span against the entry region before reading it
+        return Err(lsmerror.fault(LsmShort(k0 + un.value + pl.value, list.len(buf)), table))
+    var key = list.slice(prev, 0, sh.value)
+    key = list.concat(key, list.slice(buf, k0, k0 + un.value))
+    let payload = list.slice(buf, k0 + un.value, k0 + un.value + pl.value)
+    let kind = kind_of(buf[k0 - 1])
+    if kind == lsmmem.LsmDeleteRange
+        return Ok(lsmmem.range_tombstone(key, payload, sq.value))
+    if kind == lsmmem.LsmDelete
+        return Ok(lsmmem.tombstone(key, sq.value))
+    Ok(lsmmem.put(key, payload, sq.value))
+
+// The entries of a block's entry region, `[start, stop)`, in order.
+fn decode_entries(buf: [u8], start: Int, stop: Int,
+                  table: Int) -> Result<[lsmmem.LsmEntry], lsmerror.LsmFault> []
+    let view = bytes.from_byte_list(buf)
+    var out: [lsmmem.LsmEntry] = []
+    var prev: [u8] = []
+    var pos = start
+    while pos < stop
+        let n = entry_span(view, pos, table)!
+        if pos + n > stop
+            return Err(lsmerror.fault(LsmShort(pos + n, stop), table))
+        let e = read_entry(buf, pos, view, prev, table)!
+        out = list.push(out, e)
+        prev = e.key[:]
+        pos = pos + n
+    Ok(out)
+
+// A block's entries, with its CRC and its restart array checked.  Both
+// kinds of block are this: an index entry is an entry whose payload is
+// an offset and a length.
+fn read_block(buf: [u8], at: Int, table: Int) -> Result<[lsmmem.LsmEntry], lsmerror.LsmFault> []
+    let n = list.len(buf)
+    if n < 8
+        return Err(lsmerror.fault(LsmShort(8, n), table))
+    let want = block_crc().checksum(bytes.from_byte_list(list.slice(buf, 0, n - 4)))
+    let got = get_u32(buf, n - 4)
+    if want != got
+        return Err(lsmerror.fault(LsmBadBlockCrc(at, n, want, got), table))
+    let count = get_u32(buf, n - 8)
+    if count < 0 or count > n / 4
+        return Err(lsmerror.fault(LsmShort(8 + 4 * count, n), table))
+    let stop = n - 8 - 4 * count
+    var i = 0
+    var last: ?Int = None
+    while i < count
+        let off = get_u32(buf, n - 8 - 4 * (count - i))
+        let behind = match last
+            Some(l) => off <= l
+            None    => false
+        if off < 0 or off >= stop or behind
+            return Err(lsmerror.fault(LsmUnsortedBlock(at, i), table))
+        last = Some(off)
+        i = i + 1
+    decode_entries(buf, 0, stop, table)
+
+// The index entries of an index block, separators in ascending order.
+fn decode_index(blk: [u8], at: Int, table: Int) -> Result<[LsmIndexEntry], lsmerror.LsmFault> []
+    let es = read_block(blk, at, table)!
+    var out: [LsmIndexEntry] = []
+    var i = 0
+    while i < list.len(es)
+        if i > 0 and lsmmem.compare_keys(es[i - 1].key, es[i].key) > 0
+            return Err(lsmerror.fault(LsmUnsortedBlock(at, i), table))
+        if list.len(es[i].value) != 8
+            return Err(lsmerror.fault(LsmShort(8, list.len(es[i].value)), table))
+        out = list.push(out, LsmIndexEntry { separator: es[i].key[:],
+                                             at: get_u32(es[i].value, 0),
+                                             len: get_u32(es[i].value, 4) })
+        i = i + 1
+    Ok(out)
+
+// The filter's bytes and probe count, with the block's CRC checked.
+fn decode_bloom(blk: [u8], at: Int, table: Int) -> Result<[u8], lsmerror.LsmFault> []
+    let n = list.len(blk)
+    if n < 5
+        return Err(lsmerror.fault(LsmShort(5, n), table))
+    let want = block_crc().checksum(bytes.from_byte_list(list.slice(blk, 0, n - 4)))
+    let got = get_u32(blk, n - 4)
+    if want != got
+        return Err(lsmerror.fault(LsmBadBlockCrc(at, n, want, got), table))
+    Ok(list.slice(blk, 0, n - 4))
+
+// The reader, with its footer.
+fn feed_footer(r: LsmReader, blk: [u8]) -> Result<LsmReader, lsmerror.LsmFault> []
+    let f = decode_footer(blk, r.table)!
+    var want = LsmReady
+    if f.index_len > 0
+        want = LsmNeedBytes(r.table, f.index_at, f.index_len)
+    elif f.bloom_len > 0
+        want = LsmNeedBytes(r.table, f.bloom_at, f.bloom_len)
+    Ok(LsmReader { table: r.table, length: r.length, footer: f, index: [], bloom: [],
+                   want: want })
+
+// The reader, with its index.
+fn feed_index(r: LsmReader, blk: [u8]) -> Result<LsmReader, lsmerror.LsmFault> []
+    let idx = decode_index(blk, r.footer.index_at, r.table)!
+    var i = 0
+    while i < list.len(idx)
+        if idx[i].at < 0 or idx[i].len < 0 or idx[i].at + idx[i].len > r.length
+            return Err(lsmerror.fault(LsmShort(r.length, idx[i].at + idx[i].len), r.table))
+        i = i + 1
+    var want = LsmReady
+    if r.footer.bloom_len > 0
+        want = LsmNeedBytes(r.table, r.footer.bloom_at, r.footer.bloom_len)
+    Ok(LsmReader { table: r.table, length: r.length, footer: r.footer, index: idx,
+                   bloom: [], want: want })
+
+// The reader, with its bloom filter.
+fn feed_bloom(r: LsmReader, blk: [u8]) -> Result<LsmReader, lsmerror.LsmFault> []
+    let filter = decode_bloom(blk, r.footer.bloom_at, r.table)!
+    Ok(LsmReader { table: r.table, length: r.length, footer: r.footer, index: r.index,
+                   bloom: filter, want: LsmReady })
 
 // A writer appending to `out`.
 //
@@ -151,7 +575,8 @@ pub struct LsmWriter
 //     println("${lsmsst.writer([], lsmmem.default_options()).entries}")
 // ```
 pub fn writer(out: [u8], o: lsmmem.LsmOptions) -> LsmWriter []
-    todo("lsm-nv.lsmsst.writer")
+    LsmWriter { bytes: list.clone(out), options: o, index: [], hashes: [], entries: 0,
+                last_key: [], min_seq: 0, max_seq: 0, block_at: 0 - 1, last_seq: 0 }
 
 // `w` with `e` appended.
 //
@@ -172,7 +597,59 @@ pub fn writer(out: [u8], o: lsmmem.LsmOptions) -> LsmWriter []
 //         Err(_)   => println("out of order")
 // ```
 pub fn add(w: LsmWriter, e: lsmmem.LsmEntry) -> Result<LsmWriter, lsmerror.LsmFault> []
-    todo("lsm-nv.lsmsst.add")
+    if list.len(e.key) == 0
+        return Err(lsmerror.fault(LsmEmptyKey, 0 - 1))
+    if list.len(e.key) > key_limit(w.options)
+        return Err(lsmerror.fault(LsmTooLarge(list.len(e.key), key_limit(w.options)), 0 - 1))
+    var plen = list.len(e.value)
+    if e.kind == lsmmem.LsmDeleteRange
+        plen = list.len(e.range_end)
+    if plen > w.options.max_value_len
+        return Err(lsmerror.fault(LsmTooLarge(plen, w.options.max_value_len), 0 - 1))
+    if w.entries > 0
+        var order_at = w.block_at
+        if order_at < 0
+            // cov: skip — add leaves block_at at or above zero once the writer holds entries
+            order_at = list.len(w.bytes)
+        let by_key = lsmmem.compare_keys(w.last_key, e.key)
+        if by_key > 0
+            return Err(lsmerror.fault(LsmUnsortedBlock(order_at, w.entries), 0 - 1))
+        if by_key == 0 and e.seq >= w.last_seq
+            return Err(lsmerror.fault(LsmUnsortedBlock(order_at, w.entries), 0 - 1))
+    var buf = list.clone(w.bytes)
+    var index = list.clone(w.index)
+    var hashes = list.clone(w.hashes)
+    var block_at = w.block_at
+    var min_seq = w.min_seq
+    var max_seq = w.max_seq
+    if w.entries == 0 or e.seq < min_seq
+        min_seq = e.seq
+    if e.seq > max_seq
+        max_seq = e.seq
+    // A block is closed before the entry that would overflow it, so
+    // the separator has both the block's last key and its successor.
+    if block_at >= 0 and list.len(buf) - block_at >= w.options.block_bytes
+        let at = block_at
+        let end = close_block_at(var buf, at, w.entries, w.options)!
+        var sep = lsmmem.separator(w.last_key, e.key)
+        if list.len(sep) == 0
+            sep = w.last_key[:]
+        index = list.push(index, LsmIndexEntry { separator: sep, at: at, len: end - at })
+        block_at = 0 - 1
+    var restart = false
+    if block_at < 0
+        restart = true
+        block_at = list.len(buf)
+    elif w.entries % w.options.restart_interval == 0
+        restart = true
+    var shared = 0
+    if not restart
+        shared = common_prefix(w.last_key, e.key)
+    encode_entry(var buf, e, shared)
+    hashes = list.push(hashes, bloom_hash(e.key))
+    Ok(LsmWriter { bytes: buf, options: w.options, index: index, hashes: hashes,
+                   entries: w.entries + 1, last_key: e.key[:], min_seq: min_seq,
+                   max_seq: max_seq, block_at: block_at, last_seq: e.seq })
 
 // `w` finished: the last data block closed, the bloom and index
 // blocks written, the footer appended.
@@ -188,7 +665,33 @@ pub fn add(w: LsmWriter, e: lsmmem.LsmEntry) -> Result<LsmWriter, lsmerror.LsmFa
 //         Err(_)  => println("no")
 // ```
 pub fn finish(w: LsmWriter) -> Result<LsmWritten, lsmerror.LsmFault> []
-    todo("lsm-nv.lsmsst.finish")
+    var buf = list.clone(w.bytes)
+    var index = list.clone(w.index)
+    if w.block_at >= 0
+        let at = w.block_at
+        let end = close_block_at(var buf, at, w.entries, w.options)!
+        index = list.push(index, LsmIndexEntry { separator: w.last_key[:], at: at,
+                                                 len: end - at })
+    var bloom_at = 0 - 1
+    var bloom_len = 0
+    if w.entries > 0 and w.options.bloom_bits_per_key > 0
+        bloom_at = list.len(buf)
+        bloom_len = append_bloom(var buf, w.hashes, w.entries, w.options)
+    var index_at = 0
+    var index_len = 0
+    if list.len(index) > 0
+        let es = index |> list.map(x => lsmmem.put(x.separator[:], index_payload(x.at, x.len), 0))
+        index_at = list.len(buf)
+        index_len = write_block(var buf, es, w.options)!
+    var smallest: [u8] = []
+    if list.len(index) > 0
+        smallest = first_key_of(buf, index[0].at)!
+    let f = LsmFooter { version: format_version(), index_at: index_at, index_len: index_len,
+                        bloom_at: bloom_at, bloom_len: bloom_len, entries: w.entries,
+                        keys: lsmmem.range(smallest, w.last_key[:]),
+                        min_seq: w.min_seq, max_seq: w.max_seq }
+    append_footer(var buf, f)
+    Ok(LsmWritten { bytes: buf, footer: f })
 
 // A whole table from a sorted list of entries, appended to `out`.
 //
@@ -208,7 +711,12 @@ pub fn finish(w: LsmWriter) -> Result<LsmWritten, lsmerror.LsmFault> []
 // ```
 pub fn write_table(out: [u8], es: [lsmmem.LsmEntry],
                    o: lsmmem.LsmOptions) -> Result<LsmWritten, lsmerror.LsmFault> []
-    todo("lsm-nv.lsmsst.write_table")
+    var w = writer(out, o)
+    var i = 0
+    while i < list.len(es)
+        w = add(w, es[i])!
+        i = i + 1
+    return finish(w)
 
 // How many bytes `write_table` will append, without appending them.
 //
@@ -226,7 +734,56 @@ pub fn write_table(out: [u8], es: [lsmmem.LsmEntry],
 //         Err(_) => println("no")
 // ```
 pub fn table_len(es: [lsmmem.LsmEntry], o: lsmmem.LsmOptions) -> Result<Int, lsmerror.LsmFault> []
-    todo("lsm-nv.lsmsst.table_len")
+    var interval = o.restart_interval
+    if interval < 1
+        // cov: skip — the only options value a caller builds has a restart interval of sixteen
+        interval = 1
+    var total = 0
+    var block_at = 0
+    var rc = 0
+    var prev: [u8] = []
+    var idx: [lsmmem.LsmEntry] = []
+    var i = 0
+    while i < list.len(es)
+        let e = es[i]
+        if list.len(e.key) == 0
+            return Err(lsmerror.fault(LsmEmptyKey, 0 - 1))
+        if list.len(e.key) > key_limit(o)
+            return Err(lsmerror.fault(LsmTooLarge(list.len(e.key), key_limit(o)), 0 - 1))
+        var plen = list.len(e.value)
+        if e.kind == lsmmem.LsmDeleteRange
+            plen = list.len(e.range_end)
+        if plen > o.max_value_len
+            return Err(lsmerror.fault(LsmTooLarge(plen, o.max_value_len), 0 - 1))
+        if i > 0 and lsmmem.compare_entries(es[i - 1], e) >= 0
+            return Err(lsmerror.fault(LsmUnsortedBlock(block_at, i), 0 - 1))
+        if rc > 0 and total - block_at >= o.block_bytes
+            var sep = lsmmem.separator(prev, e.key)
+            if list.len(sep) == 0
+                sep = prev[:]
+            idx = list.push(idx, lsmmem.put(sep, index_payload(block_at, total - block_at + 4 * rc + 8), 0))
+            total = total + 4 * rc + 8
+            block_at = total
+            rc = 0
+        var restart = false
+        if rc == 0 or i % interval == 0
+            restart = true
+            rc = rc + 1
+        var shared = 0
+        if not restart
+            shared = common_prefix(prev, e.key)
+        total = total + entry_size(e, shared)
+        prev = e.key[:]
+        i = i + 1
+    if rc > 0
+        idx = list.push(idx, lsmmem.put(prev[:], index_payload(block_at, total - block_at + 4 * rc + 8), 0))
+        total = total + 4 * rc + 8
+    if list.len(es) > 0 and o.bloom_bits_per_key > 0
+        total = total + bloom_bytes(list.len(es), o) + 5
+    if list.len(idx) > 0
+        var tmp: [u8] = []
+        total = total + write_block(var tmp, idx, o)!
+    Ok(total + footer_size())
 
 // The size of the footer, in bytes.  Fixed for a given format version,
 // which is what lets a reader fetch it in one request.
@@ -238,7 +795,9 @@ pub fn table_len(es: [lsmmem.LsmEntry], o: lsmmem.LsmOptions) -> Result<Int, lsm
 //     println("${lsmsst.footer_size()}")
 // ```
 pub fn footer_size() -> Int []
-    todo("lsm-nv.lsmsst.footer_size")
+    // Ten four-byte fields, the smallest and largest keys in their
+    // fixed room, a CRC and the magic.
+    40 + 2 * key_room() + 8
 
 // The four magic bytes every table ends with, as an integer.
 //
@@ -249,7 +808,9 @@ pub fn footer_size() -> Int []
 //     println("${lsmsst.magic()}")
 // ```
 pub fn magic() -> Int []
-    todo("lsm-nv.lsmsst.magic")
+    // "LSM1", little-endian, so a hexdump of a file's last four bytes
+    // reads as the letters.
+    0x4C534D31
 
 // The format version this build writes.
 //
@@ -260,7 +821,7 @@ pub fn magic() -> Int []
 //     println("${lsmsst.format_version()}")
 // ```
 pub fn format_version() -> Int []
-    todo("lsm-nv.lsmsst.format_version")
+    1
 
 // The CRC this package checksums blocks with: crc-nv's CRC-32C.
 //
@@ -276,7 +837,7 @@ pub fn format_version() -> Int []
 //     println("${lsmsst.block_crc().width}")
 // ```
 pub fn block_crc() -> crc.Crc []
-    todo("lsm-nv.lsmsst.block_crc")
+    crc.crc32c()
 
 // ── reading ──────────────────────────────────────────────────────────
 
@@ -289,7 +850,8 @@ pub fn block_crc() -> crc.Crc []
 //     println("${lsmsst.reader(7).table}")
 // ```
 pub fn reader(id: Int) -> LsmReader []
-    todo("lsm-nv.lsmsst.reader")
+    LsmReader { table: id, length: 0 - 1, footer: empty_footer(), index: [], bloom: [],
+                want: LsmNeedLength(id) }
 
 // What `r` is waiting for.
 //
@@ -305,7 +867,7 @@ pub fn reader(id: Int) -> LsmReader []
 //         _                => println("something else")
 // ```
 pub fn wants(r: LsmReader) -> LsmRequest []
-    todo("lsm-nv.lsmsst.wants")
+    r.want
 
 // `r` told how long the file is.
 //
@@ -316,7 +878,14 @@ pub fn wants(r: LsmReader) -> LsmRequest []
 //     println("${lsmsst.feed_length(lsmsst.reader(7), 4096).length}")
 // ```
 pub fn feed_length(r: LsmReader, length: Int) -> LsmReader []
-    todo("lsm-nv.lsmsst.feed_length")
+    // A file shorter than the footer has none to fetch; asking from its
+    // first byte still gets a caller that answers with what it has a
+    // fault rather than a reader that waits forever.
+    var at = length - footer_size()
+    if at < 0
+        at = 0
+    LsmReader { table: r.table, length: length, footer: r.footer, index: r.index,
+                bloom: r.bloom, want: LsmNeedBytes(r.table, at, footer_size()) }
 
 // `r` handed the bytes it asked for.
 //
@@ -334,7 +903,26 @@ pub fn feed_length(r: LsmReader, length: Int) -> LsmReader []
 //         Err(_)   => println("wrong bytes")
 // ```
 pub fn feed(r: LsmReader, at: Int, bytes: [u8]) -> Result<LsmReader, lsmerror.LsmFault> []
-    todo("lsm-nv.lsmsst.feed")
+    // The reader asks for the footer, then the index, then the bloom,
+    // so what it still lacks says which request it is holding.
+    match r.want
+        LsmReady                           =>
+            return Err(lsmerror.fault(LsmUnexpectedFeed(0 - 1, at), r.table))
+        LsmNeedLength(t)                   =>
+            return Err(lsmerror.fault(LsmUnexpectedFeed(t, at), r.table))
+        LsmNeedBytes(t, want_at, want_len) =>
+            if at != want_at
+                return Err(lsmerror.fault(LsmUnexpectedFeed(want_at, at), r.table))
+            if list.len(bytes) != want_len
+                return Err(lsmerror.fault(LsmShort(want_len, list.len(bytes)), r.table))
+            if r.footer.version == 0
+                return feed_footer(r, bytes)
+            if list.len(r.index) == 0 and r.footer.index_len > 0
+                return feed_index(r, bytes)
+            if list.len(r.bloom) == 0 and r.footer.bloom_len > 0
+                return feed_bloom(r, bytes)
+            // cov: skip — a reader holding a byte request always matches one of the three feeds above
+            Err(lsmerror.fault(LsmUnexpectedFeed(want_at, at), r.table))
 
 // True when `r` has its footer and index and can answer lookups.
 //
@@ -345,7 +933,11 @@ pub fn feed(r: LsmReader, at: Int, bytes: [u8]) -> Result<LsmReader, lsmerror.Ls
 //     println("${lsmsst.is_open(lsmsst.reader(7))}")
 // ```
 pub fn is_open(r: LsmReader) -> Bool []
-    todo("lsm-nv.lsmsst.is_open")
+    if r.footer.version == 0
+        return false
+    if r.footer.index_len > 0 and list.len(r.index) == 0
+        return false
+    true
 
 // The table's footer, once it is open.
 //
@@ -356,7 +948,7 @@ pub fn is_open(r: LsmReader) -> Bool []
 //     println("${lsmsst.footer(lsmsst.reader(7)).entries}")
 // ```
 pub fn footer(r: LsmReader) -> LsmFooter []
-    todo("lsm-nv.lsmsst.footer")
+    r.footer
 
 // Which data block could hold `key`, as an index into the table's
 // index entries, or `-1` when no block could.
@@ -372,7 +964,21 @@ pub fn footer(r: LsmReader) -> LsmFooter []
 //     println("${lsmsst.block_for(lsmsst.reader(7), [])}")
 // ```
 pub fn block_for(r: LsmReader, key: [u8]) -> Int []
-    todo("lsm-nv.lsmsst.block_for")
+    // The first separator at or after `key`: the block it names is the
+    // only one that can hold it, since every separator before it sorts
+    // below the key and every key in those blocks sorts at or below
+    // their separators.
+    var lo = 0
+    var hi = list.len(r.index)
+    while lo < hi
+        let mid = (lo + hi) / 2
+        if lsmmem.compare_keys(r.index[mid].separator, key) < 0
+            lo = mid + 1
+        else
+            hi = mid
+    if lo < list.len(r.index)
+        return lo
+    0 - 1
 
 // The request that fetches data block `i`.
 //
@@ -385,7 +991,9 @@ pub fn block_for(r: LsmReader, key: [u8]) -> Int []
 //         _                      => println("no such block")
 // ```
 pub fn block_request(r: LsmReader, i: Int) -> LsmRequest []
-    todo("lsm-nv.lsmsst.block_request")
+    if i >= 0 and i < list.len(r.index)
+        return LsmNeedBytes(r.table, r.index[i].at, r.index[i].len)
+    LsmReady
 
 // The entries in a data block the caller has fetched, in order.
 //
@@ -404,7 +1012,13 @@ pub fn block_request(r: LsmReader, i: Int) -> LsmRequest []
 // ```
 pub fn decode_block(r: LsmReader, at: Int,
                     bytes: [u8]) -> Result<[lsmmem.LsmEntry], lsmerror.LsmFault> []
-    todo("lsm-nv.lsmsst.decode_block")
+    let es = read_block(bytes, at, r.table)!
+    var i = 1
+    while i < list.len(es)
+        if lsmmem.compare_entries(es[i - 1], es[i]) >= 0
+            return Err(lsmerror.fault(LsmUnsortedBlock(at, i), r.table))
+        i = i + 1
+    Ok(es)
 
 // The newest entry for `key` at or before `at_seq` in a block the
 // caller has fetched, or `None`.
@@ -425,7 +1039,21 @@ pub fn decode_block(r: LsmReader, at: Int,
 // ```
 pub fn find_in_block(r: LsmReader, at: Int, bytes: [u8], key: [u8],
                      at_seq: Int) -> Result<?lsmmem.LsmEntry, lsmerror.LsmFault> []
-    todo("lsm-nv.lsmsst.find_in_block")
+    let es = read_block(bytes, at, r.table)!
+    var i = 0
+    while i < list.len(es)
+        let order = lsmmem.compare_keys(es[i].key, key)
+        // Past the key: entries sort by key ascending, so nothing
+        // further can match.
+        if order > 0
+            return Ok(None)
+        // The first version at or below the snapshot is the newest one
+        // a reader at that snapshot can see.
+        if order == 0 and es[i].seq <= at_seq
+            let e = es[i]
+            return Ok(Some(e))
+        i = i + 1
+    Ok(None)
 
 // True when the table's bloom filter says `key` is definitely absent.
 //
@@ -445,7 +1073,24 @@ pub fn find_in_block(r: LsmReader, at: Int, bytes: [u8], key: [u8],
 //     println("${lsmsst.bloom_says_absent(lsmsst.reader(7), [])}")
 // ```
 pub fn bloom_says_absent(r: LsmReader, key: [u8]) -> Bool []
-    todo("lsm-nv.lsmsst.bloom_says_absent")
+    // The filter's bytes, then the probe count that built them: the
+    // reader has no options and must not guess, because a guessed probe
+    // count that differs from the writer's is a filter that reports
+    // present keys absent.
+    if list.len(r.bloom) < 2
+        return false
+    let nbits = (list.len(r.bloom) - 1) * 8
+    let k = r.bloom[list.len(r.bloom) - 1]
+    var h = bloom_hash(key)
+    let delta = ((h >>> 17) | ((h << 15) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    var j = 0
+    while j < k
+        let bit = h % nbits
+        if (r.bloom[bit / 8] & (1 << (bit % 8))) == 0
+            return true
+        h = (h + delta) & 0xFFFFFFFF
+        j = j + 1
+    false
 
 // The indices of every data block that could hold a key in
 // `[from, to)`, in order.
@@ -461,7 +1106,22 @@ pub fn bloom_says_absent(r: LsmReader, key: [u8]) -> Bool []
 //     println("${list.len(lsmsst.blocks_for_range(lsmsst.reader(7), [], []))}")
 // ```
 pub fn blocks_for_range(r: LsmReader, from: [u8], to: [u8]) -> [Int] []
-    todo("lsm-nv.lsmsst.blocks_for_range")
+    var out: [Int] = []
+    if list.len(r.index) == 0
+        return out
+    let first = block_for(r, from)
+    if first < 0
+        return out
+    var last = list.len(r.index) - 1
+    if list.len(to) > 0
+        let b = block_for(r, to)
+        if b >= 0
+            last = b
+    var i = first
+    while i <= last
+        out = list.push(out, i)
+        i = i + 1
+    out
 
 // How many data blocks the table has.
 //
@@ -472,7 +1132,7 @@ pub fn blocks_for_range(r: LsmReader, from: [u8], to: [u8]) -> [Int] []
 //     println("${lsmsst.block_count(lsmsst.reader(7))}")
 // ```
 pub fn block_count(r: LsmReader) -> Int []
-    todo("lsm-nv.lsmsst.block_count")
+    list.len(r.index)
 
 // The index entries, for a tool that wants to show a table's shape.
 //
@@ -484,7 +1144,7 @@ pub fn block_count(r: LsmReader) -> Int []
 //     println("${list.len(lsmsst.index_of(lsmsst.reader(7)))}")
 // ```
 pub fn index_of(r: LsmReader) -> [LsmIndexEntry] []
-    todo("lsm-nv.lsmsst.index_of")
+    list.clone(r.index)
 
 // How many bits a bloom filter for `keys` keys takes at
 // `o.bloom_bits_per_key`, rounded up to a byte.
@@ -502,7 +1162,7 @@ pub fn index_of(r: LsmReader) -> [LsmIndexEntry] []
 //     println("${lsmsst.bloom_bytes(1000, lsmmem.default_options())}")
 // ```
 pub fn bloom_bytes(keys: Int, o: lsmmem.LsmOptions) -> Int []
-    todo("lsm-nv.lsmsst.bloom_bytes")
+    (keys * o.bloom_bits_per_key + 7) / 8
 
 // The bloom filter's hash of `key` — the one the writer and the reader
 // must agree on.
@@ -518,7 +1178,13 @@ pub fn bloom_bytes(keys: Int, o: lsmmem.LsmOptions) -> Int []
 //     println("${lsmsst.bloom_hash([])}")
 // ```
 pub fn bloom_hash(key: [u8]) -> Int []
-    todo("lsm-nv.lsmsst.bloom_hash")
+    // FNV-1a, thirty-two bits, masked after every multiply because the
+    // mask is what makes it thirty-two bits rather than sixty-four.
+    var h = 2166136261
+    for b in key
+        h = (h ^ b) & 0xFFFFFFFF
+        h = (h * 16777619) & 0xFFFFFFFF
+    h
 
 // The length prefix `n` encodes to, in varint-nv's encoding — the one
 // this format uses for every key length, value length and offset.
@@ -530,7 +1196,9 @@ pub fn bloom_hash(key: [u8]) -> Int []
 //     println("${lsmsst.varint_len(300)}")
 // ```
 pub fn varint_len(n: Int) -> Int []
-    todo("lsm-nv.lsmsst.varint_len")
+    // The encoder's own answer rather than arithmetic that could
+    // disagree with it at a boundary.
+    bytes.len(varint.encode(n))
 
 // The varint at `off`, and how many bytes it took.
 //
@@ -547,4 +1215,6 @@ pub fn varint_len(n: Int) -> Int []
 //         Err(_) => println("not a varint")
 // ```
 pub fn decode_varint(bytes: Bytes, off: Int) -> Result<varint.Decoded, lsmerror.LsmFault> []
-    todo("lsm-nv.lsmsst.decode_varint")
+    match varint.decode_at(bytes, off)
+        Err(_) => Err(lsmerror.fault(LsmBadVarint(off), 0 - 1))
+        Ok(d)  => Ok(d)

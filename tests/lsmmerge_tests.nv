@@ -1,9 +1,5 @@
 // lsmmerge_tests.nv — which version wins, and what may be dropped.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: lsm-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // EVERY CASE HERE IS A WRONG ANSWER RATHER THAN AN ERROR IF IT FAILS.
 // A merge that picks the older version returns stale data; one that
 // drops a tombstone too early resurrects a deleted key; one that
@@ -115,7 +111,7 @@ fn test_would_drop_makes_the_invisible_decision_observable() [io]
     let m = lsmmerge.merge(2, 99, false)
 
     test.case("a tombstone is not dropped by a merge that may not drop one")
-    test.assert(lsmmerge.would_drop(m, lsmmem.tombstone([0x61], 5)) == false)
+    test.assert(not lsmmerge.would_drop(m, lsmmem.tombstone([0x61], 5)))
 
     test.case("and one that may, does")
     let bottom = lsmmerge.merge(2, 99, true)
@@ -135,7 +131,7 @@ fn test_the_merge_asks_for_a_source_rather_than_pulling_from_it() [io]
     test.assert(lsmmerge.waiting_for(m) == 0)
 
     test.case("it is not done")
-    test.assert(lsmmerge.is_done(m) == false)
+    test.assert(not lsmmerge.is_done(m))
 
     test.case("and a source index it does not have is a fault")
     match lsmmerge.feed(m, 5, [])
@@ -155,7 +151,7 @@ fn test_closing_a_source_is_not_the_same_as_feeding_it_nothing() [io]
     test.case("an empty feed leaves the merge going")
     match lsmmerge.feed(m, 0, [])
         Err(_)  => test.assert(false)
-        Ok(fed) => test.assert(lsmmerge.is_done(fed) == false)
+        Ok(fed) => test.assert(not lsmmerge.is_done(fed))
 
     test.case("a close finishes it")
     match lsmmerge.close(m, 0)
@@ -174,7 +170,7 @@ fn test_an_entry_hidden_by_a_range_tombstone_is_not_visible() [io]
     let covered = [lsmmem.range_tombstone([0x61], [0x63], 5)]
 
     test.case("a value under a newer range tombstone is invisible")
-    test.assert(lsmmerge.is_visible(value, covered) == false)
+    test.assert(not lsmmerge.is_visible(value, covered))
 
     test.case("a value NEWER than the range tombstone is visible")
     test.assert(lsmmerge.is_visible(lsmmem.put([0x62], [0x01], 9), covered))
@@ -186,7 +182,7 @@ fn test_an_entry_hidden_by_a_range_tombstone_is_not_visible() [io]
     test.assert(lsmmerge.is_visible(value, []))
 
     test.case("a tombstone is never what a reader is handed")
-    test.assert(lsmmerge.is_visible(lsmmem.tombstone([0x62], 9), []) == false)
+    test.assert(not lsmmerge.is_visible(lsmmem.tombstone([0x62], 9), []))
 
 @test
 fn test_range_tombstones_are_collected_before_visibility_is_decided() [io]

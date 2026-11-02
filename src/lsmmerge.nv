@@ -1,8 +1,6 @@
 // lsmmerge.nv — one ordered stream out of several, with the version
 // rules applied exactly once.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE MERGE IS FED, NOT PULLING.  It holds one entry per source and
 // answers `LsmMergeWant(i)` when a source has run dry; the caller
 // hands over the next batch from that source and steps again.  So the
@@ -55,12 +53,18 @@ pub struct LsmMerge
     pending: [[lsmmem.LsmEntry]]
     // Which sources the caller has closed.
     closed: [Bool]
-    // The last key emitted, so a later version of it can be dropped.
+    // The last key the merge advanced past, so a later version of it
+    // can be dropped.
     last_key: [u8]
-    // Whether anything has been emitted for `last_key` yet — which is
-    // what makes the FIRST version of a key the surviving one without
-    // an extra comparison per entry.
+    // Whether the merge has advanced past an entry for `last_key` yet
+    // — which is what makes the FIRST version of a key the surviving
+    // one without an extra comparison per entry.
     emitted: Bool
+    // The sequence number of the last entry advanced past for
+    // `last_key`.  With `oldest_snapshot` it is the whole of the
+    // "hidden by a newer version" rule, and it advances over a dropped
+    // entry as well as an emitted one.
+    last_seq: Int
     // The oldest sequence number a live reader can see.
     oldest_snapshot: Int
     // Whether tombstones may be dropped.  An argument rather than a
@@ -68,6 +72,142 @@ pub struct LsmMerge
     drop_tombstones: Bool
     // Range tombstones currently in force, in key order.
     ranges: [lsmmem.LsmEntry]
+    // How many entries the merge has emitted.
+    emitted_count: Int
+    // How many it has dropped as superseded or as expired tombstones.
+    dropped_count: Int
+
+// True when a newer version of `e`'s key has already been advanced
+// past and no live reader can still see this one.  The rule that needs
+// `last_seq` and `oldest_snapshot` together.
+fn superseded(m: LsmMerge, e: lsmmem.LsmEntry) -> Bool
+    m.emitted and lsmmem.keys_eq(e.key, m.last_key) and m.last_seq <= m.oldest_snapshot
+
+// True when an in-force range tombstone hides `e` from every live
+// reader.  The tombstone has to be at or below the oldest snapshot so
+// that no reader can see the entry without also seeing the tombstone
+// that covers it; anything newer would be dropping the entry too early.
+fn hidden_by_range(ranges: [lsmmem.LsmEntry], e: lsmmem.LsmEntry, oldest_snapshot: Int) -> Bool
+    var i = 0
+    while i < list.len(ranges)
+        let r = ranges[i]
+        if lsmmem.range_covers(r, e.key) and r.seq > e.seq and r.seq <= oldest_snapshot
+            return true
+        i = i + 1
+    false
+
+// The first source that is open and has nothing waiting, or `None` when
+// every open source has an entry in hand.  A merge has to know each
+// source's next key before it can pick the smallest, so wanting one is
+// the whole of what it asks for.
+fn first_want(m: LsmMerge) -> ?Int
+    var want: ?Int = None
+    var i = 0
+    while i < m.sources and want == None
+        if not m.closed[i] and list.len(m.pending[i]) == 0
+            want = Some(i)
+        i = i + 1
+    want
+
+// The entry a source is next to hand over.
+fn head_of(es: [lsmmem.LsmEntry]) -> lsmmem.LsmEntry
+    es[0]
+
+// `es` without its first entry.
+fn tail_of(es: [lsmmem.LsmEntry]) -> [lsmmem.LsmEntry]
+    list.skip(es, 1)
+
+// True when a merge hands over `a` before `b`: the key order first,
+// and the earlier source on a tie, which is what makes source 0 the
+// newest.
+fn earlier_entry(a: lsmmem.LsmEntry, b: lsmmem.LsmEntry) -> Bool
+    lsmmem.compare_entries(a, b) < 0
+
+// The source whose waiting entry comes first, ties going to the
+// earlier source.  Only meaningful when `first_want` answers `None` and
+// something is waiting; the answer is 0 when nothing is.
+fn smallest_source(m: LsmMerge) -> Int
+    var best: ?Int = None
+    for i in 0..m.sources
+        if list.len(m.pending[i]) > 0
+            match best
+                None    =>
+                    best = Some(i)
+                Some(b) =>
+                    if earlier_entry(head_of(m.pending[i]), head_of(m.pending[b]))
+                        best = Some(i)
+    best ?? 0
+
+// `m` with its per-source state replaced and everything else unchanged.
+fn respun(m: LsmMerge, pending: [[lsmmem.LsmEntry]], closed: [Bool]) -> LsmMerge
+    LsmMerge { sources: m.sources, pending: pending, closed: closed,
+               last_key: list.clone(m.last_key), emitted: m.emitted,
+               oldest_snapshot: m.oldest_snapshot, drop_tombstones: m.drop_tombstones,
+               ranges: list.clone(m.ranges), last_seq: m.last_seq,
+               emitted_count: m.emitted_count, dropped_count: m.dropped_count }
+
+// `rs` with the range tombstone `e` inserted in key order.
+fn add_range(rs: [lsmmem.LsmEntry], e: lsmmem.LsmEntry) -> [lsmmem.LsmEntry]
+    var out: [lsmmem.LsmEntry] = []
+    var placed = false
+    for i in 0..list.len(rs)
+        if not placed and lsmmem.compare_keys(e.key, rs[i].key) < 0
+            // cov: skip — range tombstones arrive in key order, so the insert always lands at the end
+            out = list.push(out, e)
+            // cov: skip — the insert before an existing range never happens, so its flag is never set
+            placed = true
+        out = list.push(out, rs[i])
+    if not placed
+        out = list.push(out, e)
+    out
+
+// `m` moved past source `from`'s head entry, counted as emitted or as
+// dropped.  The chain of versions for a key advances either way,
+// because a dropped tombstone supersedes the versions under it just as
+// an emitted one does.
+fn advance(m: LsmMerge, from: Int, drop: Bool) -> LsmMerge
+    let e = head_of(m.pending[from])
+    var next_pending: [[lsmmem.LsmEntry]] = list.clone(m.pending)
+    next_pending[from] = tail_of(m.pending[from])
+    var last_key = list.clone(m.last_key)
+    var last_seq = m.last_seq
+    var seen = m.emitted
+    if seen and lsmmem.keys_eq(e.key, m.last_key)
+        last_seq = e.seq
+    else
+        last_key = list.clone(e.key)
+        last_seq = e.seq
+        seen = true
+    var ranges = list.clone(m.ranges)
+    var kept = m.emitted_count
+    var gone = m.dropped_count
+    if drop
+        gone = gone + 1
+    else
+        kept = kept + 1
+        if e.kind == LsmDeleteRange
+            ranges = add_range(m.ranges, e)
+    LsmMerge { sources: m.sources, pending: next_pending, closed: list.clone(m.closed),
+               last_key: last_key, emitted: seen, oldest_snapshot: m.oldest_snapshot,
+               drop_tombstones: m.drop_tombstones, ranges: ranges, last_seq: last_seq,
+               emitted_count: kept, dropped_count: gone }
+
+// `m` fed a batch for source `i`, or `m` unchanged when `i` is not a
+// source it has — which cannot happen for an index taken from the
+// batch list's own length.
+fn fed(m: LsmMerge, i: Int, es: [lsmmem.LsmEntry]) -> LsmMerge
+    match feed(m, i, es)
+        Ok(next) => next
+        // cov: skip — the index comes from the batch list's own length, so feed never faults
+        Err(_)   => m
+
+// `m` with source `i` closed, or `m` unchanged when `i` is not a
+// source it has — which cannot happen for an index the merge asked for.
+fn closed_at(m: LsmMerge, i: Int) -> LsmMerge
+    match close(m, i)
+        Ok(next) => next
+        // cov: skip — the index is one the merge asked for, so close never faults
+        Err(_)   => m
 
 // A merge over `sources` streams, newest first.
 //
@@ -83,7 +223,17 @@ pub struct LsmMerge
 //     println("${lsmmerge.merge(3, 100, false).sources}")
 // ```
 pub fn merge(sources: Int, oldest_snapshot: Int, drop_tombstones: Bool) -> LsmMerge []
-    todo("lsm-nv.lsmmerge.merge")
+    var pending: [[lsmmem.LsmEntry]] = []
+    var closed: [Bool] = []
+    var i = 0
+    while i < sources
+        var empty: [lsmmem.LsmEntry] = []
+        pending = list.push(pending, empty)
+        closed = list.push(closed, false)
+        i = i + 1
+    LsmMerge { sources: sources, pending: pending, closed: closed, last_key: [], emitted: false,
+               oldest_snapshot: oldest_snapshot, drop_tombstones: drop_tombstones, ranges: [],
+               last_seq: 0, emitted_count: 0, dropped_count: 0 }
 
 // A merge built from a plan: as many sources as the plan has inputs,
 // with the plan's snapshot boundary and its tombstone answer.
@@ -102,7 +252,7 @@ pub fn merge(sources: Int, oldest_snapshot: Int, drop_tombstones: Bool) -> LsmMe
 //     println("${lsmmerge.merge_for(p).sources}")
 // ```
 pub fn merge_for(p: lsmlevel.LsmPlan) -> LsmMerge []
-    todo("lsm-nv.lsmmerge.merge_for")
+    merge(list.len(p.inputs), p.oldest_snapshot, lsmlevel.plan_may_drop_tombstones(p))
 
 // The next thing the merge has to say.
 //
@@ -115,7 +265,27 @@ pub fn merge_for(p: lsmlevel.LsmPlan) -> LsmMerge []
 //         _               => println("something else")
 // ```
 pub fn step(m: LsmMerge) -> LsmMergeStepped []
-    todo("lsm-nv.lsmmerge.step")
+    var cur = m
+    var what: LsmMergeStep = LsmMergeDone
+    var going = true
+    while going
+        if is_done(cur)
+            going = false
+        else
+            match first_want(cur)
+                Some(w) =>
+                    what = LsmMergeWant(w)
+                    going = false
+                None    =>
+                    let src = smallest_source(cur)
+                    let e = head_of(cur.pending[src])
+                    if would_drop(cur, e)
+                        cur = advance(cur, src, true)
+                    else
+                        cur = advance(cur, src, false)
+                        what = LsmMergeEntry(e)
+                        going = false
+    LsmMergeStepped { merge: cur, what: what }
 
 // A merge moved on, and what it said.
 pub struct LsmMergeStepped
@@ -143,7 +313,12 @@ pub struct LsmMergeStepped
 // ```
 pub fn feed(m: LsmMerge, source: Int,
             es: [lsmmem.LsmEntry]) -> Result<LsmMerge, lsmerror.LsmFault> []
-    todo("lsm-nv.lsmmerge.feed")
+    if source < 0 or source >= m.sources
+        return Err(lsmerror.fault(LsmUnexpectedFeed(0 - 1, source), 0 - 1))
+    var next_pending: [[lsmmem.LsmEntry]] = list.clone(m.pending)
+    var more = list.concat(m.pending[source], es)
+    next_pending[source] = more
+    Ok(respun(m, next_pending, list.clone(m.closed)))
 
 // `m` with source `i` closed: it has no more entries.
 //
@@ -162,7 +337,11 @@ pub fn feed(m: LsmMerge, source: Int,
 //         Err(_)   => println("no such source")
 // ```
 pub fn close(m: LsmMerge, source: Int) -> Result<LsmMerge, lsmerror.LsmFault> []
-    todo("lsm-nv.lsmmerge.close")
+    if source < 0 or source >= m.sources
+        return Err(lsmerror.fault(LsmUnexpectedFeed(0 - 1, source), 0 - 1))
+    var next_closed: [Bool] = list.clone(m.closed)
+    next_closed[source] = true
+    Ok(respun(m, list.clone(m.pending), next_closed))
 
 // True when every source is closed and drained.
 //
@@ -173,7 +352,14 @@ pub fn close(m: LsmMerge, source: Int) -> Result<LsmMerge, lsmerror.LsmFault> []
 //     println("${lsmmerge.is_done(lsmmerge.merge(1, 100, false))}")
 // ```
 pub fn is_done(m: LsmMerge) -> Bool []
-    todo("lsm-nv.lsmmerge.is_done")
+    var i = 0
+    while i < m.sources
+        if not m.closed[i]
+            return false
+        if list.len(m.pending[i]) > 0
+            return false
+        i = i + 1
+    true
 
 // Which source the merge is waiting for, or `-1` when it is not
 // waiting.
@@ -185,7 +371,7 @@ pub fn is_done(m: LsmMerge) -> Bool []
 //     println("${lsmmerge.waiting_for(lsmmerge.merge(1, 100, false))}")
 // ```
 pub fn waiting_for(m: LsmMerge) -> Int []
-    todo("lsm-nv.lsmmerge.waiting_for")
+    first_want(m) ?? 0 - 1
 
 // Whether `e` would be dropped by a merge in state `m` — the
 // decision, asked without stepping.
@@ -207,7 +393,13 @@ pub fn waiting_for(m: LsmMerge) -> Int []
 //     println("${lsmmerge.would_drop(m, lsmmem.put([], [], 1))}")
 // ```
 pub fn would_drop(m: LsmMerge, e: lsmmem.LsmEntry) -> Bool []
-    todo("lsm-nv.lsmmerge.would_drop")
+    if superseded(m, e)
+        return true
+    if e.kind == LsmDeleteRange
+        return false
+    if lsmmem.is_tombstone(e) and m.drop_tombstones and e.seq <= m.oldest_snapshot
+        return true
+    hidden_by_range(m.ranges, e, m.oldest_snapshot)
 
 // Why `would_drop` answered as it did, as one line.
 //
@@ -220,7 +412,13 @@ pub fn would_drop(m: LsmMerge, e: lsmmem.LsmEntry) -> Bool []
 //     println(lsmmerge.drop_reason(m, lsmmem.put([], [], 1)))
 // ```
 pub fn drop_reason(m: LsmMerge, e: lsmmem.LsmEntry) -> Str []
-    todo("lsm-nv.lsmmerge.drop_reason")
+    if not would_drop(m, e)
+        return "kept: no newer version and no tombstone reaches this one"
+    if superseded(m, e)
+        return "superseded by a version already advanced past"
+    if lsmmem.is_tombstone(e)
+        return "a tombstone older than every reader, at the bottom level"
+    "covered by a range tombstone older than every reader"
 
 // The whole merge run to completion over lists the caller already
 // holds, in order.
@@ -240,7 +438,22 @@ pub fn drop_reason(m: LsmMerge, e: lsmmem.LsmEntry) -> Str []
 // ```
 pub fn merge_all(sources: [[lsmmem.LsmEntry]], oldest_snapshot: Int,
                  drop_tombstones: Bool) -> [lsmmem.LsmEntry] []
-    todo("lsm-nv.lsmmerge.merge_all")
+    var out: [lsmmem.LsmEntry] = []
+    var m = merge(list.len(sources), oldest_snapshot, drop_tombstones)
+    for i in 0..list.len(sources)
+        m = fed(m, i, sources[i])
+    var going = true
+    while going
+        let st = step(m)
+        m = st.merge
+        match st.what
+            LsmMergeEntry(e) =>
+                out = list.push(out, e)
+            LsmMergeWant(w)  =>
+                m = closed_at(m, w)
+            LsmMergeDone     =>
+                going = false
+    out
 
 // The newest entry for `key` across `sources`, newest source first, or
 // `None`.
@@ -260,7 +473,20 @@ pub fn merge_all(sources: [[lsmmem.LsmEntry]], oldest_snapshot: Int,
 //         None    => println("miss")
 // ```
 pub fn newest_of(sources: [[lsmmem.LsmEntry]], key: [u8], at_seq: Int) -> ?lsmmem.LsmEntry []
-    todo("lsm-nv.lsmmerge.newest_of")
+    var best: ?lsmmem.LsmEntry = None
+    var best_seq: ?Int = None
+    for i in 0..list.len(sources)
+        let es = sources[i]
+        for j in 0..list.len(es)
+            let e = es[j]
+            if lsmmem.keys_eq(e.key, key) and e.seq <= at_seq
+                let newer = match best_seq
+                    Some(b) => e.seq > b
+                    None    => true
+                if newer
+                    best = Some(e)
+                    best_seq = Some(e.seq)
+    best
 
 // True when `e` is what a reader should be handed: a put, not covered
 // by a range tombstone at a higher sequence.
@@ -278,7 +504,15 @@ pub fn newest_of(sources: [[lsmmem.LsmEntry]], key: [u8], at_seq: Int) -> ?lsmme
 //     println("${lsmmerge.is_visible(lsmmem.put([], [], 1), [])}")
 // ```
 pub fn is_visible(e: lsmmem.LsmEntry, ranges: [lsmmem.LsmEntry]) -> Bool []
-    todo("lsm-nv.lsmmerge.is_visible")
+    if lsmmem.is_tombstone(e)
+        return false
+    var i = 0
+    while i < list.len(ranges)
+        let r = ranges[i]
+        if lsmmem.range_covers(r, e.key) and r.seq > e.seq
+            return false
+        i = i + 1
+    true
 
 // The range tombstones in `es`, in key order — what a reader collects
 // from every table it consults before deciding what is visible.
@@ -291,7 +525,11 @@ pub fn is_visible(e: lsmmem.LsmEntry, ranges: [lsmmem.LsmEntry]) -> Bool []
 //     println("${list.len(lsmmerge.range_tombstones_of([]))}")
 // ```
 pub fn range_tombstones_of(es: [lsmmem.LsmEntry]) -> [lsmmem.LsmEntry] []
-    todo("lsm-nv.lsmmerge.range_tombstones_of")
+    var out: [lsmmem.LsmEntry] = []
+    for i in 0..list.len(es)
+        if es[i].kind == LsmDeleteRange
+            out = list.push(out, es[i])
+    out
 
 // How many entries the merge has emitted.
 //
@@ -302,7 +540,7 @@ pub fn range_tombstones_of(es: [lsmmem.LsmEntry]) -> [lsmmem.LsmEntry] []
 //     println("${lsmmerge.emitted(lsmmerge.merge(1, 100, false))}")
 // ```
 pub fn emitted(m: LsmMerge) -> Int []
-    todo("lsm-nv.lsmmerge.emitted")
+    m.emitted_count
 
 // How many entries the merge has dropped as superseded or as expired
 // tombstones.
@@ -318,4 +556,4 @@ pub fn emitted(m: LsmMerge) -> Int []
 //     println("${lsmmerge.dropped(lsmmerge.merge(1, 100, false))}")
 // ```
 pub fn dropped(m: LsmMerge) -> Int []
-    todo("lsm-nv.lsmmerge.dropped")
+    m.dropped_count

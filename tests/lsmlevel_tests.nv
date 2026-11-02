@@ -1,10 +1,6 @@
 // lsmlevel_tests.nv — the manifest, and the compaction policy that is
 // testable because it runs nothing.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: lsm-nv.<module>.<fn>`.
-// That is the expected result until the bodies land.
-//
 // THE WHOLE ARGUMENT FOR A PLANNER THAT RUNS NOTHING IS THIS FILE.
 // Every case below builds a manifest by hand, asks for a plan and
 // asserts on the answer — no file, no thread, no clock.  A planner
@@ -33,8 +29,8 @@ fn test_an_empty_store_has_nothing_to_compact() [io]
 fn test_level_zero_overlaps_and_every_other_level_does_not() [io]
     test.case("which is one predicate, not `level == 0` in six places")
     test.assert(lsmlevel.is_overlapping(0))
-    test.assert(lsmlevel.is_overlapping(1) == false)
-    test.assert(lsmlevel.is_overlapping(6) == false)
+    test.assert(not lsmlevel.is_overlapping(1))
+    test.assert(not lsmlevel.is_overlapping(6))
 
 @test
 fn test_level_zeros_trigger_is_a_table_count_and_the_rest_is_bytes() [io]
@@ -67,7 +63,7 @@ fn test_four_level_zero_tables_are_picked_before_anything_else() [io]
     let p = lsmlevel.pick(m, lsmmem.default_options())
 
     test.case("there is work")
-    test.assert(lsmlevel.plan_is_empty(p) == false)
+    test.assert(not lsmlevel.plan_is_empty(p))
 
     test.case("all four go in")
     test.assert(list.len(p.inputs) == 4)
@@ -176,8 +172,8 @@ fn test_a_tombstone_may_only_be_dropped_at_the_bottom() [io]
                 deep = next
             Err(_)   => test.assert(false)
     let dp = lsmlevel.pick(deep, lsmmem.default_options())
-    test.assert(dp.at_bottom == false)
-    test.assert(lsmlevel.plan_may_drop_tombstones(dp) == false)
+    test.assert(not dp.at_bottom)
+    test.assert(not lsmlevel.plan_may_drop_tombstones(dp))
 
 @test
 fn test_a_snapshot_boundary_travels_on_the_plan() [io]
@@ -253,7 +249,7 @@ fn test_two_plans_that_touch_the_same_keys_must_not_run_at_once() [io]
 
     test.case("and two plans over disjoint ranges do not")
     let b = lsmlevel.plan_range(m, 0, [0x70], [0x72], 0)
-    test.assert(lsmlevel.plans_conflict(a, b) == false)
+    test.assert(not lsmlevel.plans_conflict(a, b))
 
 @test
 fn test_the_planner_reports_what_a_compaction_will_cost() [io]

@@ -12,12 +12,6 @@ everything since has followed. This package is the arithmetic of one,
 and nothing else: it opens no file, starts no thread and takes no
 lock.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is
-declared with its full signature, but every body is a `todo()` that
-panics when called. The package is published so its design can be
-reviewed and depended on before it is implemented. Version 0.1.0 will
-be the first working release.
-
 ## What it is
 
 An **entry** is one version of one key: the key, a value, a
@@ -135,10 +129,9 @@ fn main() [io]
                             println("${list.len(w.bytes)} bytes, ${w.footer.entries} entries")
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: lsm-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`. The tests are
+the specification the implementation is held to: every case is a round
+trip or a refusal, and none of them opens a file.
 
 ## What the package contains
 
@@ -305,6 +298,7 @@ novo test tests/lsmsst_tests.nv     # 14 tests: the table format and the reader 
 novo test tests/lsmwal_tests.nv     # 12 tests: the log, its checksum and its recovery
 novo test tests/lsmlevel_tests.nv   # 13 tests: the manifest and the compaction planner
 novo test tests/lsmmerge_tests.nv   # 13 tests: the merge and the version rules
+novo test tests/lsm_edge_tests.nv   # 20 tests: damaged input and hand-built blocks
 ```
 
 The reference implementations are LevelDB and RocksDB. The table
@@ -317,40 +311,6 @@ compaction above the bottom level, that a read consults every level-0
 table and one table per level below, that a torn record ends recovery
 rather than failing it, that a record from a previous generation ends
 it too, and that a frozen memtable refuses a write.
-
-The tests compile today and fail at run, each on the
-`not implemented: lsm-nv.<module>.<fn>` panic that is its body. That is
-the expected state of an interface release. They turn green one at a
-time as bodies land.
-
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| `lsmmem.default_options` | no |
-| `lsmmem.compare_entries`, `.compare_keys`, `.keys_eq`, `.prefix_end`, `.separator` | no |
-| `lsmmem.put`, `.tombstone`, `.range_tombstone`, `.is_tombstone`, `.range_covers`, `.entry_bytes` | no |
-| `lsmmem.memtable`, `.insert`, `.insert_batch`, `.get`, `.scan`, `.should_flush`, `.freeze` | no |
-| `lsmmem.entries`, `.count`, `.key_range` | no |
-| `lsmmem.range`, `.ranges_overlap`, `.ranges_union`, `.range_holds` | no |
-| `lsmsst.writer`, `.add`, `.finish`, `.write_table`, `.table_len` | no |
-| `lsmsst.footer_size`, `.magic`, `.format_version`, `.block_crc` | no |
-| `lsmsst.reader`, `.wants`, `.feed_length`, `.feed`, `.is_open`, `.footer` | no |
-| `lsmsst.block_for`, `.block_request`, `.decode_block`, `.find_in_block` | no |
-| `lsmsst.bloom_says_absent`, `.blocks_for_range`, `.block_count`, `.index_of` | no |
-| `lsmsst.bloom_bytes`, `.bloom_hash`, `.varint_len`, `.decode_varint` | no |
-| `lsmwal.header_size`, `.record_header_size`, `.new_header`, `.checkpoint` | no |
-| `lsmwal.write_header`, `.read_header`, `.write_record`, `.write_batch`, `.batch_len` | no |
-| `lsmwal.recovery`, `.replay`, `.is_done`, `.committed`, `.stopped_by`, `.truncate_to` | no |
-| `lsmwal.record_crc`, `.fold_checksum`, `.is_current`, `.read_record` | no |
-| `lsmlevel.manifest`, `.table_ref`, `.add_table`, `.remove_table`, `.apply`, `.tables_at` | no |
-| `lsmlevel.is_overlapping`, `.tables_holding`, `.read_path` | no |
-| `lsmlevel.level_bytes`, `.level_budget`, `.level_pressure`, `.total_bytes`, `.read_amplification` | no |
-| `lsmlevel.pick`, `.pick_with`, `.plan_range`, `.plan_is_empty`, `.plan_bytes` | no |
-| `lsmlevel.plan_may_drop_tombstones`, `.plans_conflict`, `.reason_text` | no |
-| `lsmmerge.merge`, `.merge_for`, `.step`, `.feed`, `.close`, `.is_done`, `.waiting_for` | no |
-| `lsmmerge.would_drop`, `.drop_reason`, `.merge_all`, `.newest_of`, `.is_visible` | no |
-| `lsmerror.fault`, `.kind_name`, `.message`, `.is_corruption`, `.ends_recovery` | no |
 
 ## Licence
 
