@@ -5,7 +5,7 @@ All notable changes to lsm-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
-## Unreleased
+## 0.1.0 — 2026-11-03
 
 ### Fixed
 
@@ -14,6 +14,8 @@ with the pre-1.0 rule that a breaking change bumps the MINOR number.
 ### Changed
 
 - The merge, compaction-planning and table-check internals hold "no source", "no level" and "no earlier offset" as optionals instead of `-1`; no public signature or result changes.
+
+This release requires novo 0.23.0 or later.
 
 ## 0.1.0 — 2026-10-11
 
