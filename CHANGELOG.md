@@ -5,6 +5,14 @@ All notable changes to lsm-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1 — 2026-11-29
+
+### Changed
+
+- Internal: the little-endian 32-bit reads of `lsmsst` and `lsmwal` call `bytes.read_u32_le`, and `keys_eq` is `a == b`. No public signature and no answer changed.
+
+This release requires novo 0.26.3 or later.
+
 ## 0.1.0 — 2026-11-03
 
 ### Fixed

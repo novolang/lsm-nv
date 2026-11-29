@@ -168,7 +168,7 @@ fn put_u8(var out: [u8], v: Int)
 
 // The four little-endian bytes at `at` of `buf`, as an integer.
 fn get_u32(buf: [u8], at: Int) -> Int
-    buf[at] | (buf[at + 1] << 8) | (buf[at + 2] << 16) | (buf[at + 3] << 24)
+    bytes.read_u32_le(buf, at)
 
 // Append every byte of `bs`.
 fn put_all(var out: [u8], bs: [u8])

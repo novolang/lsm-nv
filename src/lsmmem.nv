@@ -201,7 +201,7 @@ pub fn compare_keys(a: [u8], b: [u8]) -> Int []
 //     println("${lsmmem.keys_eq([], [])}")
 // ```
 pub fn keys_eq(a: [u8], b: [u8]) -> Bool []
-    compare_keys(a, b) == 0
+    a == b
 
 // The shortest key that sorts after every key with prefix `p` — `p`
 // with its last non-`0xFF` byte incremented and everything after it
