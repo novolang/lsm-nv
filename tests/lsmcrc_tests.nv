@@ -1,0 +1,34 @@
+// lsmcrc_tests.nv — the checksum a block and a log record carry, against
+// the catalogue.
+//
+// CRC-32C over the nine bytes `123456789` is 0xE3069283, the check value
+// of the Castagnoli polynomial.  The table's blocks and the log's
+// records are both summed with the algorithm the package publishes, so a
+// stored checksum is the catalogue's for the same bytes.
+
+use std.bytes
+use std.test
+use lsmsst
+use lsmwal
+
+@test
+fn test_the_block_and_the_record_checksum_are_the_catalogue_crc_32c() [io]
+    let msg = bytes.from_str("123456789")
+
+    test.case("a block is summed whole with CRC-32C")
+    test.assert_eq(lsmsst.block_crc().width, 32)
+    test.assert_eq(lsmsst.block_crc().checksum(msg), 0xE3069283)
+
+    test.case("a log record is summed whole with the same algorithm")
+    test.assert_eq(lsmwal.record_crc().width, 32)
+    test.assert_eq(lsmwal.record_crc().checksum(msg), 0xE3069283)
+
+    test.case("the chain a record continues, folded a byte at a time, ends at the same value")
+    let algo = lsmwal.record_crc()
+    let state = lsmwal.fold_checksum(algo.start(), [49, 50, 51, 52, 53, 54, 55, 56, 57])
+    test.assert_eq(algo.finish(state), 0xE3069283)
+
+    test.case("and a chain split in two continues where it stopped")
+    let head = lsmwal.fold_checksum(algo.start(), [49, 50, 51, 52])
+    let both = lsmwal.fold_checksum(head, [53, 54, 55, 56, 57])
+    test.assert_eq(algo.finish(both), 0xE3069283)

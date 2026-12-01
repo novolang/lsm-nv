@@ -5,6 +5,16 @@ All notable changes to lsm-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.2 — 2026-12-02
+
+### Changed
+
+- The dependency range of crc-nv is `^0.2.0`.  `lsmsst.block_crc()` and `lsmwal.record_crc()` answer `crc.crc32c()`, which crc-nv 0.2.0 keeps.  The type `crc.Crc` of their answers gains a field in crc-nv 0.2.0 and is built by the constructors only, so no signature of this package and no answer changes.
+
+### Added
+
+- `tests/lsmcrc_tests.nv`, one case: the block checksum and the record checksum of `123456789` are 0xE3069283, the check value of CRC-32C, whole and folded a byte at a time through `lsmwal.fold_checksum`, and a chain split in two continues where it stopped.
+
 ## 0.1.1 — 2026-11-29
 
 ### Changed
