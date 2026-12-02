@@ -968,14 +968,7 @@ pub fn block_for(r: LsmReader, key: [u8]) -> Int []
     // only one that can hold it, since every separator before it sorts
     // below the key and every key in those blocks sorts at or below
     // their separators.
-    var lo = 0
-    var hi = list.len(r.index)
-    while lo < hi
-        let mid = (lo + hi) / 2
-        if lsmmem.compare_keys(r.index[mid].separator, key) < 0
-            lo = mid + 1
-        else
-            hi = mid
+    let lo = list.lower_bound_by(r.index, entry => lsmmem.compare_keys(entry.separator, key))
     if lo < list.len(r.index)
         return lo
     0 - 1

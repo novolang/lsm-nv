@@ -5,6 +5,14 @@ All notable changes to lsm-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.3 — 2026-12-02
+
+### Changed
+
+- Internal: `lsmsst.block_for` calls `list.lower_bound_by` in place of a hand-written loop. The separators are sorted, so the answer is that of the loop. No public signature and no answer changed.
+
+This release requires novo 0.26.10 or later.
+
 ## 0.1.2 — 2026-12-02
 
 ### Changed
